@@ -32,7 +32,7 @@ class DeepSeekSttTests(unittest.TestCase):
             os.environ["PI_DESKTOP_WAKE_ENGINE"] = "auto"
             self.assertEqual(wake.wake_engine_preference(), "auto")
 
-    def test_key_comes_from_dedicated_profile_not_global_pi(self):
+    def test_key_resolution_uses_dedicated_profile_then_pi_auth_then_env(self):
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=True):
             base = Path(td)
             os.environ["USERPROFILE"] = str(base)
@@ -41,12 +41,21 @@ class DeepSeekSttTests(unittest.TestCase):
             global_auth.write_text(json.dumps({"deepseek": {"type": "api_key", "key": "global-fixture"}}))
             agent = base / "PiDesktopCompanion" / "agent"
             with patch.object(stt, "AGENT_DIR", agent):
-                self.assertEqual(stt._deepseek_key(), "")
+                # A key stored by `pi auth login deepseek` works out of the box.
+                self.assertEqual(stt._deepseek_key(), "global-fixture")
                 agent.mkdir(parents=True)
                 (agent / "auth.json").write_text(json.dumps({"deepseek": {"type": "api_key", "key": "desktop-fixture"}}))
+                # The Desktop-specific sign-in takes precedence over global Pi auth.
                 self.assertEqual(stt._deepseek_key(), "desktop-fixture")
                 os.environ["DEEPSEEK_API_KEY"] = "env-fixture"
                 self.assertEqual(stt._deepseek_key(), "env-fixture")
+            global_auth.write_text("{}")
+            agent.mkdir(parents=True, exist_ok=True)
+            (agent / "auth.json").unlink()
+            with patch.object(stt, "AGENT_DIR", agent):
+                self.assertEqual(stt._deepseek_key(), "env-fixture")
+                del os.environ["DEEPSEEK_API_KEY"]
+                self.assertEqual(stt._deepseek_key(), "")
 
     def test_request_uses_deepseek_asr_endpoint_with_dedicated_key(self):
         seen = {}

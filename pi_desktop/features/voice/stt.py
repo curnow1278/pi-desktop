@@ -77,17 +77,23 @@ def _log(message: str) -> None:
         pass
 
 
-def _deepseek_key() -> str:
-    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    if key:
-        return key
-    auth = AGENT_DIR / "auth.json"
+def _key_from_auth(auth: Path) -> str:
     try:
         data = json.loads(auth.read_text(encoding="utf-8"))
         entry = data.get("deepseek") or {}
         return str(entry.get("key") or "").strip()
     except Exception:
         return ""
+
+
+def _deepseek_key() -> str:
+    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if key:
+        return key
+    # Prefer the isolated Desktop sign-in, then reuse the standard Pi auth
+    # entry created by `pi auth login deepseek`. Never write or copy the key.
+    pi_auth = Path(os.environ.get("USERPROFILE") or Path.home()) / ".pi" / "agent" / "auth.json"
+    return _key_from_auth(AGENT_DIR / "auth.json") or _key_from_auth(pi_auth)
 
 
 def _wav_bytes(pcm: bytes) -> bytes:
@@ -186,7 +192,8 @@ def transcribe(pcm: bytes, engine: str | None = None) -> str:
             return ""
         except Exception as exc:
             _API_RETRY_AT = time.monotonic() + _API_COOLDOWN
-            _log(f"deepseek-api-unavailable {type(exc).__name__} (falling back to local whisper)")
+            code = f" {exc.code}" if isinstance(exc, urllib.error.HTTPError) else ""
+            _log(f"deepseek-api-unavailable {type(exc).__name__}{code} (falling back to local whisper)")
     try:
         return _transcribe_whisper(wav)
     except Exception as exc:
