@@ -5,19 +5,18 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import subprocess
-import sys
 
-from assistant import tui_command
-from desktop_profile import WORKSPACE_DIR, available_models, desktop_env, load_settings
+from pi_desktop.features.setup.profile import load_settings
+from pi_desktop.integrations.pi.cli import available_models, desktop_env
+from pi_desktop.integrations.pi.rpc import tui_command
+from pi_desktop.paths import WORKSPACE_DIR
 
 
-def main() -> int:
-    if len(sys.argv) != 5:
+def main(args: list[str]) -> int:
+    if len(args) != 4:
         return 2
-    done = Path(sys.argv[1])
-    started = Path(sys.argv[2])
-    pidfile = Path(sys.argv[3])
-    session_id = sys.argv[4]
+    done, started, pidfile = map(Path, args[:3])
+    session_id = args[3]
     started.write_text(str(os.getpid()), encoding="utf-8")
     pidfile.write_text(str(os.getpid()), encoding="utf-8")
     code = 1
@@ -35,7 +34,3 @@ def main() -> int:
         except Exception:
             pass
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

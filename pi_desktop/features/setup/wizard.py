@@ -7,7 +7,9 @@ import threading
 import tkinter as tk
 from tkinter import ttk
 
-import desktop_profile as profile
+from pi_desktop.features.setup import profile
+from pi_desktop.integrations.pi import cli
+from pi_desktop.paths import WORKSPACE_DIR
 
 
 class SetupWizard:
@@ -93,7 +95,7 @@ class SetupWizard:
 
         def load():
             try:
-                self.results.put((profile.available_models(), ""))
+                self.results.put((cli.available_models(), ""))
             except FileNotFoundError as exc:
                 self.results.put(([], str(exc)))
             except Exception:
@@ -121,9 +123,9 @@ class SetupWizard:
 
     def sign_in(self):
         try:
-            command = profile.auth_command(self.provider.get().strip().lower(), self.api_key.get())
-            profile.prepare_dirs()
-            self.login_process = subprocess.Popen(command, cwd=profile.WORKSPACE_DIR, env=profile.desktop_env(),
+            command = cli.auth_command(self.provider.get().strip().lower(), self.api_key.get())
+            cli.prepare_dirs()
+            self.login_process = subprocess.Popen(command, cwd=WORKSPACE_DIR, env=cli.desktop_env(),
                                                   creationflags=subprocess.CREATE_NEW_CONSOLE)
         except (ValueError, FileNotFoundError) as exc:
             self.status.set(str(exc))

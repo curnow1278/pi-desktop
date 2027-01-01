@@ -1,6 +1,14 @@
-# Pi Desktop for Windows
+# Pi Desktop for Windows — DeepSeek STT edition
 
-Pi Desktop is a standalone animated companion that runs a dedicated Pi session. This source release includes the `desktop_tools.ts` extension; the launcher loads it automatically. Do not install the extension into your regular Pi profile.
+Pi Desktop is a standalone animated companion that runs a dedicated Pi session. This build is based on the DeepSeek STT edition: voice commands use DeepSeek speech-to-text by default, with local Whisper as the offline option and failure fallback. The launcher automatically loads the bundled Pi extension; the TypeScript tools need no separate installation. Do not install the extension into your regular Pi profile.
+
+## Source layout
+
+- `desktop.py` — public launcher; start it with `python desktop.py`.
+- `pi_desktop/features/` — feature-owned code: **chat** (mascot and rendering), **setup** (wizard and router settings), **history** (hand off to the Pi TUI), **voice** (DeepSeek STT, local Whisper wake fallback, TTS, language, and voice control), **memory**, **reminders**, and **diary**.
+- `pi_desktop/integrations/` — Pi CLI/RPC and extension wiring; Windows hotkeys and window controls.
+- `pi_desktop/app.py`, `instances.py`, and `paths.py` — app lifecycle, bot coordination, and shared paths.
+- `tests/` and `scripts/package_release.py` — in the repository only. From the repo root, use `python -B -m unittest discover -s tests` and `python -B scripts/package_release.py`. The tests use Windows and the installed Pi CLI; the voice resampler test also uses NumPy.
 
 ## Install and set up
 
@@ -36,11 +44,13 @@ The Desktop stores are `agent\memory\memories.sqlite`, `agent\reminders\bank.md`
 ## Privacy and storage
 
 - The ZIP contains application source and instructions only. It does not contain `auth.json`, router configuration, conversation history, memory, reminders, diaries, voice models, or logs.
-- `%LOCALAPPDATA%\PiDesktopCompanion` holds the local Desktop profile, sessions, and options. Pi manages its credentials in `agent\auth.json`; do not share that file. Desktop does not import your normal Pi credentials, provider environment variables, project instructions, extensions, or MCP servers. Startup does not create a Windows login shortcut.
+- `%LOCALAPPDATA%\PiDesktopCompanion` holds the local Desktop profile, sessions, and options. Pi manages chat credentials in `agent\auth.json`; do not share that file. Desktop does not import your normal Pi credentials, provider environment variables, project instructions, extensions, or MCP servers. Startup does not create a Windows login shortcut.
+- **Voice privacy:** voice capture is off by default. When enabled with **DeepSeek STT (cloud)** selected, recorded utterances (PCM WAV audio) are sent to `https://api.deepseek.com/v1/tools/asr` using a DeepSeek key from the Desktop profile (sign in to the `deepseek` Pi provider) or the `DEEPSEEK_API_KEY` environment variable. `DEEPSEEK_STT_BASE_URL` overrides the endpoint and `DEEPSEEK_STT_LANGUAGE` sets the language (default `en`). API failures fall back to local Whisper and retry DeepSeek after a 30-second cooldown. Select **Speech-to-text → Local Whisper (offline)** to avoid sending audio to DeepSeek. The wake detector itself uses local Whisper `base.en` by default.
 - These tools store data locally, but when you use them in chat, your selected provider receives your prompts, relevant conversation context, and tool results used in the response. A third-party router may forward that data to an upstream provider. The local profile is separate from your coding profile, but **it is not a filesystem sandbox**: Pi's standard tools can access files available to your Windows account.
 
 ## Controls
 
 - Press **Alt+/** to summon the mascot. Right-click → **Type a message** to chat without the microphone. The same menu has model selection, options, history, and quit. While the mascot or its input has focus, **Esc** can stop the current task.
-- Voice capture is off by default. If enabled from the mascot menu, command dictation uses Windows Voice Typing (**Win+H**), which is subject to Windows speech/privacy settings. Typed chat does not require the microphone or extra Python packages.
-- To use a local **“Hey Pi”** wake detector, install `faster-whisper` and `sounddevice` (`python -m pip install faster-whisper sounddevice`). The first Whisper use may download the model; models are not bundled. You can set `PI_DESKTOP_WAKE_ENGINE=whisper` to select this engine explicitly. Keep **Voice capture** off to avoid microphone use.
+- Press **Alt+/** to summon the mascot and start listening when capture is enabled. Right-click → **Type a message** to chat without the microphone. The same menu has model selection, voice options, history, and quit.
+- Voice capture is off by default. Typed chat needs no microphone or extra voice packages. For voice input, enable capture and install capture/local fallback dependencies with `python -m pip install faster-whisper sounddevice numpy`. Models are not bundled and may download on first use.
+- With voice capture enabled, **Speech-to-text** in the right-click menu switches between **DeepSeek STT (cloud)** (the default, using the dedicated Desktop `deepseek` sign-in or `DEEPSEEK_API_KEY`) and **Local Whisper (offline)**. The selection is stored in the Desktop profile. `PI_DESKTOP_STT_ENGINE=deepseek|whisper` overrides it for a run. If you use another chat provider and want cloud STT, sign in to `deepseek` as well in setup, or leave the engine on Local Whisper. The default wake detector is local Whisper `base.en`; `PI_DESKTOP_WAKE_ENGINE=auto|whisper|vosk|porcupine` overrides it. Keep **Voice capture** off to avoid microphone use.

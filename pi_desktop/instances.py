@@ -25,7 +25,7 @@ import os
 from pathlib import Path
 import time
 
-from desktop_profile import DATA_DIR
+from pi_desktop.paths import DATA_DIR
 
 DEFAULT_CANVAS_W = 360
 DEFAULT_CANVAS_H = 214

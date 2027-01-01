@@ -1,8 +1,8 @@
 """Offline wake-word listener for the Pi desktop mascot.
 
-Only listens for English wake phrases ("Hey Pi", "Hey there", "Hey buddy", ...) using a tiny local Vosk
-grammar model. After waking, the microphone is released and the mascot hands
-command dictation to Windows Voice Typing (Win+H) in its floating text box.
+Listens for local wake phrases ("Hey Pi", "Hey there", "Hey buddy", ...) using
+faster-whisper base.en by default, with Vosk / Porcupine fallback. After waking,
+the mascot starts its speech-to-text session.
 
 All failures are reported as events. Missing audio devices or model files
 leave the mascot usable with the // shortcut.
@@ -15,10 +15,10 @@ import math
 import os
 from pathlib import Path
 import queue
+
+from pi_desktop.paths import DATA_DIR
 import re
 import threading
-
-from desktop_profile import DATA_DIR
 
 SAMPLE_RATE = 16_000
 WAKE_PHRASES = [
@@ -109,7 +109,9 @@ def whisper_model_dir():
 
 
 def wake_engine_preference() -> str:
-    return os.environ.get("PI_DESKTOP_WAKE_ENGINE", "auto").strip().lower()
+    # Local faster-whisper is the default wake-word recognizer; set
+    # PI_DESKTOP_WAKE_ENGINE=auto| vosk|porcupine to override explicitly.
+    return os.environ.get("PI_DESKTOP_WAKE_ENGINE", "whisper").strip().lower()
 
 
 def is_wake(text: str) -> bool:

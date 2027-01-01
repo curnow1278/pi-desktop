@@ -1,0 +1,21 @@
+# Build output and interpreter caches
+/dist/
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local config and user data never belong in the repository
+.env
+.env.*
+auth.json
+models.json
+desktop-profile.json
+*.sqlite*
+*.db
+*.log
+*.jsonl
+bank.md
+/agent/
+/workspace/
+/sessions/
+/preview/

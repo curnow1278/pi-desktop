@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import ctypes as c
 from ctypes import wintypes as w
+import json
 import math
 import os
 from pathlib import Path
@@ -24,13 +25,15 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import simpledialog
 
-from desktop_profile import DATA_DIR
-from mathtext import latex_to_pieces, latex_to_unicode
-
-from hotkey import AltSlashListener
-from tts import Speaker, enabled as tts_enabled
-from voice import SILENCE_TIMEOUT, VoiceEngine, is_cancel
-from winh import focus_window, foreground_window, restore_foreground, send_escape, send_win_h, top_level
+from pi_desktop.paths import DATA_DIR
+from pi_desktop.features.chat.mathtext import latex_to_pieces, latex_to_unicode
+from pi_desktop.features.voice.stt import VoiceSession, get_engine_preference, set_engine_preference
+from pi_desktop.features.voice.tts import Speaker, enabled as tts_enabled
+from pi_desktop.features.voice.wake import SILENCE_TIMEOUT, VoiceEngine, is_cancel
+from pi_desktop.integrations.windows.hotkey import AltSlashListener
+from pi_desktop.integrations.windows.winh import (
+    focus_window, foreground_window, restore_foreground, send_escape, send_win_h, top_level,
+)
 
 BG = "#010203"  # transparent colour key
 ORANGE = "#D97757"
@@ -223,6 +226,35 @@ def _save_capture_pref(enabled: bool) -> None:
         path = _capture_state_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("1" if enabled else "0", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _voice_control_path():
+    override = os.environ.get("PI_DESKTOP_VOICE_CONTROL")
+    if override:
+        return Path(override)
+    return DATA_DIR / "voice_control.json"
+
+
+def _voice_control_ack_path():
+    return _voice_control_path().with_name("voice_control_ack.json")
+
+
+def _read_voice_control():
+    try:
+        data = json.loads(_voice_control_path().read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_json_atomic(path, data) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, path)
     except Exception:
         pass
 
@@ -698,12 +730,17 @@ class Mascot:
         self.thinking_levels = []
         self.model_menu = None
         self.thinking_menu = None
+        self.stt_menu = None
         self.model_submenus = []
         if capture_enabled is None:
             capture_enabled = _load_capture_default()
         self.voice_hardware_allowed = use_voice and os.environ.get("PI_DESKTOP_NO_VOICE") != "1"
         self.capture_enabled = bool(capture_enabled)
         self.use_voice = self.voice_hardware_allowed and self.capture_enabled
+        # Mark any pre-existing control command as seen so a stale "toggle"
+        # request from before this launch never replays on startup.
+        initial_control = _read_voice_control()
+        self._voice_control_seen = str(initial_control.get("id") or "") if initial_control else ""
         if markdown_enabled is None:
             markdown_enabled = _load_markdown_default()
         self.markdown_enabled = bool(markdown_enabled)
@@ -724,6 +761,7 @@ class Mascot:
         self.winh_active = False
         self.assistant_busy = False
         self.winh_sent = False
+        self.stt = None
         self.winh_starting = None
         self.winh_focus_retries = []
         self.input_window = None
@@ -971,13 +1009,33 @@ class Mascot:
         return "break"
 
     def _stop_winh_via_escape(self):
-        # Escape stops active Voice Typing and is harmless when it is already
-        # off; a Win+H toggle here would turn stale-off dictation back ON.
+        # DeepSeek-STT edition: no Windows Voice Typing is involved; just stop
+        # the microphone capture session.
         self._ignore_esc_until = time.monotonic() + 0.4
-        try:
-            self.winh_stop()
-        except Exception:
-            pass
+        self._stop_stt()
+
+    def _stt_on(self):
+        self.winh_starting = None
+        if not self.winh_active or self.closed:
+            return
+        if self.stt is not None:
+            return
+        self.stt = VoiceSession(self._stt_emit)
+        self.stt.start()
+        self.winh_sent = True
+        log_line("stt-session-start")
+
+    def _stt_emit(self, text):
+        self.inbox.put({"type": "stt_text", "text": text})
+
+    def _stop_stt(self):
+        session, self.stt = self.stt, None
+        if session is not None:
+            try:
+                session.stop()
+            except Exception:
+                pass
+            log_line("stt-session-stop")
 
     def _clear_activity(self):
         if self.activity_kind is not None:
@@ -1178,8 +1236,8 @@ class Mascot:
             self._bubble_dirty = True
             if was_speaking:
                 self.state = "speaking"
-        # Let focus settle, then start Windows Voice Typing into the text box.
-        self.winh_starting = self.root.after(140, self._winh_on)
+        # Let focus settle, then start the DeepSeek-STT microphone session.
+        self.root.after(140, self._stt_on)
 
     def _winh_on(self):
         # Normalize state first: stop any lingering Voice Typing with Escape,
@@ -1225,6 +1283,7 @@ class Mascot:
         was_sent = self.winh_sent
         self.winh_sent = False
         win, self.input_window = self.input_window, None
+        self._stop_stt()
         if was_sent and stop_winh:
             self._stop_winh_via_escape()
         if win is not None:
@@ -1255,19 +1314,10 @@ class Mascot:
         self._start_wake_listener()
 
     def _reassert_winh(self):
-        """Force the input box to the foreground and re-send Win+H.
-
-        Normalizes with Escape first so Win+H cannot toggle dictation off when
-        Windows Voice Typing is already running.
-        """
-        self._force_focus_sequence()
-        if self.winh_starting is not None:
-            try:
-                self.root.after_cancel(self.winh_starting)
-            except Exception:
-                pass
-            self.winh_starting = None
-        self.winh_starting = self.root.after(20, self._winh_on)
+        """Keep the DeepSeek-STT microphone session running while listening."""
+        if self.stt is not None:
+            return
+        self.root.after(20, self._stt_on)
 
     def _ensure_listening_after_output(self):
         """Force mascot focus and Win+H on after every reply."""
@@ -1403,6 +1453,18 @@ class Mascot:
             label="Disable Markdown rendering" if self.markdown_enabled else "Enable Markdown rendering",
             command=self.toggle_markdown,
         )
+        stt_menu = tk.Menu(menu, tearoff=0)
+        self.stt_menu = stt_menu
+        current_stt = get_engine_preference()
+        stt_menu.add_command(
+            label=f"{'✓ ' if current_stt == 'deepseek' else '   '}DeepSeek STT (cloud)",
+            command=lambda: self.set_stt_engine_choice("deepseek"),
+        )
+        stt_menu.add_command(
+            label=f"{'✓ ' if current_stt == 'whisper' else '   '}Local Whisper (offline)",
+            command=lambda: self.set_stt_engine_choice("whisper"),
+        )
+        menu.add_cascade(label="Speech-to-text", menu=stt_menu)
         menu.add_separator()
 
         model_menu = tk.Menu(menu, tearoff=0)
@@ -1498,11 +1560,68 @@ class Mascot:
     def toggle_capture(self):
         self.set_capture_enabled(not self.capture_enabled)
 
+    def _poll_voice_control(self):
+        """Apply on/off/toggle/status requests from the assistant or helper tools.
+
+        A small JSON file (voice_control.json) carries {id, action, pid}. Only
+        the mascot whose pid matches handles it and answers with an ack file,
+        so the assistant can switch its own bot's microphone without going
+        through the voice command parser.
+        """
+        data = _read_voice_control()
+        if not data:
+            return
+        cmd_id = str(data.get("id") or "")
+        if not cmd_id or cmd_id == self._voice_control_seen:
+            return
+        target = data.get("pid")
+        if target not in (None, "", 0, "0") and str(target) != str(os.getpid()):
+            return
+        self._voice_control_seen = cmd_id
+        action = str(data.get("action") or "").strip().lower()
+        ok = True
+        detail = ""
+        if action in ("on", "enable", "true", "1"):
+            self.set_capture_enabled(True)
+            detail = "voice capture on"
+        elif action in ("off", "disable", "false", "0"):
+            self.set_capture_enabled(False)
+            detail = "voice capture off"
+        elif action in ("toggle", "flip"):
+            self.set_capture_enabled(not self.capture_enabled)
+            detail = "voice capture toggled"
+        elif action in ("status", "state", "get"):
+            detail = "voice capture status"
+        else:
+            ok = False
+            detail = f"unknown action: {action}"
+        log_line(f"voice-control action={action} ok={ok} enabled={self.capture_enabled} busy={self.assistant_busy}")
+        _write_json_atomic(_voice_control_ack_path(), {
+            "id": cmd_id,
+            "pid": os.getpid(),
+            "ok": ok,
+            "action": action,
+            "enabled": bool(self.capture_enabled),
+            "detail": detail,
+            "at": time.time(),
+        })
+
     def toggle_markdown(self):
         self.set_markdown_enabled(not self.markdown_enabled)
 
     def toggle_long_input(self):
         self.set_long_input_enabled(not self.long_input_enabled)
+
+    def set_stt_engine_choice(self, engine: str):
+        try:
+            selected = set_engine_preference(engine)
+        except Exception as exc:
+            log_line(f"stt-pref-error {type(exc).__name__}: {exc}")
+            self.set_caption("Could not switch speech-to-text engine", 4)
+            return
+        log_line(f"stt-engine {selected}")
+        label = "DeepSeek STT" if selected == "deepseek" else "Local Whisper"
+        self.set_caption(f"Speech-to-text: {label}", 4)
 
     def set_auto_listen_enabled(self, enabled: bool):
         enabled = bool(enabled)
@@ -1545,20 +1664,29 @@ class Mascot:
             return
         self.capture_enabled = enabled
         _save_capture_pref(enabled)
+        # Switching the microphone never aborts or interrupts a running task:
+        # keep its thinking/speaking state and output bubble intact when busy.
+        busy = bool(self.assistant_busy) or self.state in ("thinking", "speaking")
+        prev_state = self.state
         if not enabled:
             self.use_voice = False
             if self.winh_active:
                 self.end_winh_session(restore=True)
             self._stop_wake_listener()
-            self.set_state("idle")
-            self.set_caption("Voice capture disabled", 4)
+            if busy:
+                self.state = prev_state
+            else:
+                self.set_state("idle")
+                self.set_caption("Voice capture disabled", 4)
         else:
             self.use_voice = self.voice_hardware_allowed
-            self.show()
+            if not busy:
+                self.show()
             if self.use_voice:
                 self._start_wake_listener()
-                self.set_caption("Voice capture enabled — say Hey Pi, Hey there, or Alt+/", 5)
-            else:
+                if not busy:
+                    self.set_caption("Voice capture enabled — say Hey Pi, Hey there, or Alt+/", 5)
+            elif not busy:
                 self.set_caption("Voice capture enabled (microphone unavailable)", 5)
 
     def _match_model(self, target):
@@ -1867,6 +1995,18 @@ class Mascot:
                         # Input box already open: re-assert Win+H so Alt+/
                         # still brings up Windows Voice Typing on demand.
                         self._reassert_winh()
+            elif kind == "stt_text":
+                if not self.winh_active or self.input_entry is None:
+                    continue
+                text = str(event.get("text") or "").strip()
+                if not text:
+                    continue
+                try:
+                    existing = self._input_text()
+                    prefix = "" if not existing or existing.endswith((" ", "\n")) else " "
+                    self.input_entry.insert("end", prefix + text)
+                except Exception:
+                    pass
             elif kind == "wake":
                 if self.coordinator is not None and not self.is_active:
                     continue
@@ -3434,6 +3574,9 @@ class Mascot:
         if self.closed:
             return
         self._drain()
+        if self.closed:
+            return
+        self._poll_voice_control()
         if self.closed:
             return
         self._refresh_active()
