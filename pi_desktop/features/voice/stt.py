@@ -1,16 +1,7 @@
-"""Speech-to-text voice session for the DeepSeek edition of Pi Desktop.
+"""Record utterances and transcribe with DeepSeek, ElevenLabs, or local Whisper.
 
-Replaces Windows Voice Typing (Win+H) with a local microphone capture that
-segments speech by silence and transcribes each utterance through DeepSeek's
-ASR endpoint ``POST /v1/tools/asr`` (multipart fields ``file`` + ``language``,
-JSON response ``{"text": ...}`` — the same route Kestrel Alopex uses).
-Endpoint override: DEEPSEEK_STT_BASE_URL; language: DEEPSEEK_STT_LANGUAGE
-(default en).  If the DeepSeek endpoint is not available, it falls back to the
-local faster-whisper model already installed under
-%LOCALAPPDATA%/PiDesktopCompanion/models/whisper.
-
-Session timing (auto-send after 1 s punctuation / 3 s silence, 60 s idle
-timeout, auto-listen after reply, Esc to end) stays in mascot.py unchanged.
+Cloud failures fall back to local Whisper. Prompt submission and voice-session
+inactivity timers live in mascot.py.
 """
 
 from __future__ import annotations
@@ -23,45 +14,55 @@ import queue
 import struct
 import threading
 import time
-import urllib.error
+from urllib.error import HTTPError
 import urllib.request
+import uuid
 import wave
-
-from pi_desktop.paths import AGENT_DIR, DATA_DIR
 
 SAMPLE_RATE = 16_000
 CHUNK = 1600  # 100 ms
-SILENCE_END = 0.8  # seconds of silence that closes one utterance
+SILENCE_END = 0.5  # seconds of silence that closes one utterance
 MIN_RMS = 260.0  # int16 energy gate (~quiet room noise floor is below this)
 MAX_UTTERANCE = 25.0
+
+ENGINE_LABELS = {
+    "deepseek": "DeepSeek STT (cloud)",
+    "elevenlabs": "ElevenLabs Scribe v2 (cloud)",
+    "whisper": "Local Whisper (offline)",
+}
+
+
+def _normalize_engine(engine: str) -> str:
+    value = engine.strip().lower()
+    return {"local": "whisper", "local-whisper": "whisper"}.get(value, value)
 
 
 def stt_state_path() -> Path:
     override = os.environ.get("PI_DESKTOP_STT_STATE")
     if override:
         return Path(override)
-    return DATA_DIR / "stt_engine.txt"
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PiDesktop" / "stt_engine.txt"
 
 
 def get_engine_preference() -> str:
-    """Return the preferred STT engine: "deepseek" or "whisper"."""
-    env = os.environ.get("PI_DESKTOP_STT_ENGINE")
-    if env is not None:
-        value = env.strip().lower()
-        if value in ("deepseek", "whisper"):
-            return value
+    """Return the active STT engine, honoring an environment override."""
+    override = _normalize_engine(os.environ.get("PI_DESKTOP_STT_ENGINE", ""))
+    if override in ENGINE_LABELS:
+        return override
     try:
-        value = stt_state_path().read_text(encoding="utf-8").strip().lower()
-        if value in ("deepseek", "whisper"):
+        value = _normalize_engine(stt_state_path().read_text(encoding="utf-8"))
+        if value in ENGINE_LABELS:
             return value
-    except Exception:
+    except (OSError, UnicodeError):
         pass
     return "deepseek"
 
 
 def set_engine_preference(engine: str) -> str:
-    """Persist the STT engine choice; returns the normalized value."""
-    value = "whisper" if str(engine).strip().lower() in ("whisper", "local", "local-whisper") else "deepseek"
+    """Persist the STT engine choice; return the normalized value."""
+    value = _normalize_engine(engine)
+    if value not in ENGINE_LABELS:
+        raise ValueError("Unknown speech-to-text engine")
     path = stt_state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(value, encoding="utf-8")
@@ -70,30 +71,24 @@ def set_engine_preference(engine: str) -> str:
 
 def _log(message: str) -> None:
     try:
-        path = DATA_DIR / "mascot.log"
+        path = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PiDesktop" / "mascot.log"
         with path.open("a", encoding="utf-8") as fh:
             fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [stt] {message}\n")
     except Exception:
         pass
 
 
-def _key_from_auth(auth: Path) -> str:
+def _deepseek_key() -> str:
+    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if key:
+        return key
+    auth = Path(os.environ.get("USERPROFILE") or Path.home()) / ".pi" / "agent" / "auth.json"
     try:
         data = json.loads(auth.read_text(encoding="utf-8"))
         entry = data.get("deepseek") or {}
         return str(entry.get("key") or "").strip()
     except Exception:
         return ""
-
-
-def _deepseek_key() -> str:
-    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    if key:
-        return key
-    # Prefer the isolated Desktop sign-in, then reuse the standard Pi auth
-    # entry created by `pi auth login deepseek`. Never write or copy the key.
-    pi_auth = Path(os.environ.get("USERPROFILE") or Path.home()) / ".pi" / "agent" / "auth.json"
-    return _key_from_auth(AGENT_DIR / "auth.json") or _key_from_auth(pi_auth)
 
 
 def _wav_bytes(pcm: bytes) -> bytes:
@@ -106,25 +101,22 @@ def _wav_bytes(pcm: bytes) -> bytes:
     return out.getvalue()
 
 
-_API_RETRY_AT = 0.0
+_API_RETRY_AT: dict[str, float] = {}
 _API_COOLDOWN = 30.0
 _WHISPER = None
 _WHISPER_LOCK = threading.Lock()
 
 
-def _transcribe_deepseek(wav: bytes) -> str:
-    """POST the WAV to DeepSeek's ASR endpoint (same route as Kestrel Alopex)."""
-    key = _deepseek_key()
-    if not key:
-        raise RuntimeError("no DeepSeek API key")
-    base = (os.environ.get("DEEPSEEK_STT_BASE_URL") or "https://api.deepseek.com").rstrip("/")
-    path = "/tools/asr" if base.endswith("/v1") else "/v1/tools/asr"
-    language = (os.environ.get("DEEPSEEK_STT_LANGUAGE") or "en").strip() or "en"
-    boundary = "----pi-desktop-stt-boundary"
-    parts = []
-    parts.append(
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{language}\r\n".encode("utf-8")
-    )
+class _MissingAPIKey(RuntimeError):
+    pass
+
+
+def _post_wav(url: str, wav: bytes, fields: dict[str, str], auth_header: str, credential: str) -> str:
+    boundary = f"pi-desktop-stt-{uuid.uuid4().hex}"
+    parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode("utf-8")
+        for name, value in fields.items()
+    ]
     parts.append(
         (
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
@@ -136,17 +128,34 @@ def _transcribe_deepseek(wav: bytes) -> str:
     parts.append(f"--{boundary}--\r\n".encode("utf-8"))
     body = b"".join(parts)
     request = urllib.request.Request(
-        f"{base}{path}",
-        data=body,
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-        },
+        url, data=body, method="POST",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
     )
+    request.add_unredirected_header(auth_header, credential)
     with urllib.request.urlopen(request, timeout=15) as response:
-        payload = json.loads(response.read().decode("utf-8", "replace"))
-    text = str(payload.get("text") or "").strip()
+        payload = json.load(response)
+    text = payload.get("text") if isinstance(payload, dict) else None
+    if not isinstance(text, str):
+        raise ValueError("Invalid transcription response")
     return " ".join(text.splitlines()).strip()
+
+
+def _transcribe_deepseek(wav: bytes) -> str:
+    key = _deepseek_key()
+    if not key:
+        raise _MissingAPIKey()
+    base = (os.environ.get("DEEPSEEK_STT_BASE_URL") or "https://api.deepseek.com").rstrip("/")
+    path = "/tools/asr" if base.endswith("/v1") else "/v1/tools/asr"
+    language = (os.environ.get("DEEPSEEK_STT_LANGUAGE") or "en").strip() or "en"
+    return _post_wav(f"{base}{path}", wav, {"language": language}, "Authorization", f"Bearer {key}")
+
+
+def _transcribe_elevenlabs(wav: bytes) -> str:
+    key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+    if not key:
+        raise _MissingAPIKey()
+    return _post_wav("https://api.elevenlabs.io/v1/speech-to-text", wav,
+                     {"model_id": "scribe_v2", "tag_audio_events": "false"}, "xi-api-key", key)
 
 
 def _transcribe_whisper(wav: bytes) -> str:
@@ -155,7 +164,7 @@ def _transcribe_whisper(wav: bytes) -> str:
         if _WHISPER is None:
             from faster_whisper import WhisperModel
 
-            cache = DATA_DIR / "models" / "whisper"
+            cache = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PiDesktop" / "models" / "whisper"
             model_name = os.environ.get("PI_DESKTOP_WHISPER_MODEL", "base.en").strip() or "base.en"
             _WHISPER = WhisperModel(model_name, device="cpu", compute_type="int8", download_root=str(cache))
         model = _WHISPER
@@ -175,29 +184,24 @@ def _pcm_from_wav(wav: bytes) -> bytes:
 def transcribe(pcm: bytes, engine: str | None = None) -> str:
     """Transcribe one utterance using the selected engine.
 
-    Preference is read per utterance so switching engines from the control
-    pane takes effect immediately. DeepSeek API failures fall back to local
-    whisper for that utterance, and the API is retried after a short cooldown
-    instead of being disabled for the rest of the process lifetime.
+    Read the preference per utterance. Each cloud engine has its own cooldown
+    and falls back only to local Whisper, never to the other cloud provider.
     """
-    global _API_RETRY_AT
-    selected = (engine or get_engine_preference()).strip().lower()
+    selected = _normalize_engine(engine or get_engine_preference())
     wav = _wav_bytes(pcm)
-    if selected != "whisper" and time.monotonic() >= _API_RETRY_AT:
+    cloud = {"deepseek": _transcribe_deepseek, "elevenlabs": _transcribe_elevenlabs}.get(selected)
+    if cloud is not None and time.monotonic() >= _API_RETRY_AT.get(selected, 0.0):
         try:
-            text = _transcribe_deepseek(wav)
-            if text:
-                return text
-            # Empty text: treat as silence, don't fall back.
-            return ""
+            return cloud(wav)  # A valid empty transcript is silence, not a failure.
         except Exception as exc:
-            _API_RETRY_AT = time.monotonic() + _API_COOLDOWN
-            code = f" {exc.code}" if isinstance(exc, urllib.error.HTTPError) else ""
-            _log(f"deepseek-api-unavailable {type(exc).__name__}{code} (falling back to local whisper)")
+            _API_RETRY_AT[selected] = time.monotonic() + _API_COOLDOWN
+            # Do not log response bodies, URLs, transcripts, or credential-bearing exceptions.
+            reason = f"HTTP {exc.code}" if isinstance(exc, HTTPError) else type(exc).__name__
+            _log(f"{selected}-api-unavailable {reason} (falling back to local whisper)")
     try:
         return _transcribe_whisper(wav)
     except Exception as exc:
-        _log(f"whisper-failed {type(exc).__name__}")
+        _log(f"whisper-failed {type(exc).__name__}: {exc}")
         return ""
 
 
@@ -237,7 +241,8 @@ class VoiceSession:
 
         buf = bytearray()
         speaking = False
-        silent = 0.0
+        silent_samples = 0
+        silence_end_samples = round(SILENCE_END * SAMPLE_RATE)
         started = 0.0
         try:
             with sd.RawInputStream(
@@ -258,16 +263,16 @@ class VoiceSession:
                             started = now
                             buf = bytearray()
                         buf.extend(chunk)
-                        silent = 0.0
+                        silent_samples = 0
                     elif speaking:
                         buf.extend(chunk)
-                        silent += len(chunk) / 2.0 / SAMPLE_RATE
-                        if silent >= SILENCE_END or now - started >= MAX_UTTERANCE:
+                        silent_samples += len(samples)
+                        if silent_samples >= silence_end_samples or now - started >= MAX_UTTERANCE:
                             if len(buf) > SAMPLE_RATE:  # at least ~0.5 s of audio
                                 self._utterances.put(bytes(buf))
                             buf = bytearray()
                             speaking = False
-                            silent = 0.0
+                            silent_samples = 0
         except Exception as exc:
             _log(f"capture-error {type(exc).__name__}: {exc}")
         if buf and speaking:

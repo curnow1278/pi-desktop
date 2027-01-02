@@ -23,17 +23,14 @@ import time
 import unicodedata
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import simpledialog
 
-from pi_desktop.paths import DATA_DIR
 from pi_desktop.features.chat.mathtext import latex_to_pieces, latex_to_unicode
-from pi_desktop.features.voice.stt import VoiceSession, get_engine_preference, set_engine_preference
+from pi_desktop.features.chat.mascot_move import clamp_origin, parse_move, snap_origin
+from pi_desktop.features.voice.stt import ENGINE_LABELS, VoiceSession, get_engine_preference, set_engine_preference
 from pi_desktop.features.voice.tts import Speaker, enabled as tts_enabled
 from pi_desktop.features.voice.wake import SILENCE_TIMEOUT, VoiceEngine, is_cancel
 from pi_desktop.integrations.windows.hotkey import AltSlashListener
-from pi_desktop.integrations.windows.winh import (
-    focus_window, foreground_window, restore_foreground, send_escape, send_win_h, top_level,
-)
+from pi_desktop.integrations.windows.window_focus import focus_window, foreground_window, restore_foreground, top_level
 
 BG = "#010203"  # transparent colour key
 ORANGE = "#D97757"
@@ -44,6 +41,7 @@ BUBBLE_BG = "#1D1917"
 BUBBLE_FG = "#FFF6ED"
 CANVAS_W, CANVAS_H = 360, 214
 CANVAS_W_MAX = 720
+TEXT_INPUT_HINT = "Type a message · Enter sends · Shift+Enter adds a line · Esc closes"
 INPUT_MAX_LINES = 12
 LONG_INPUT_MIN_LINES = 5
 LONG_INPUT_MAX_LINES = 24
@@ -208,7 +206,7 @@ def _capture_state_path():
     override = os.environ.get("PI_DESKTOP_CAPTURE_STATE")
     if override:
         return Path(override)
-    return DATA_DIR / "voice_capture.txt"
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PiDesktop" / "voice_capture.txt"
 
 
 def _load_capture_default() -> bool:
@@ -234,7 +232,7 @@ def _voice_control_path():
     override = os.environ.get("PI_DESKTOP_VOICE_CONTROL")
     if override:
         return Path(override)
-    return DATA_DIR / "voice_control.json"
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PiDesktop" / "voice_control.json"
 
 
 def _voice_control_ack_path():
@@ -263,7 +261,7 @@ def _long_input_state_path():
     override = os.environ.get("PI_DESKTOP_LONG_INPUT_STATE")
     if override:
         return Path(override)
-    return DATA_DIR / "long_input.txt"
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PiDesktop" / "long_input.txt"
 
 
 def _load_long_input_default() -> bool:
@@ -289,7 +287,7 @@ def _markdown_state_path():
     override = os.environ.get("PI_DESKTOP_MARKDOWN_STATE")
     if override:
         return Path(override)
-    return DATA_DIR / "markdown_render.txt"
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PiDesktop" / "markdown_render.txt"
 
 
 def _load_markdown_default() -> bool:
@@ -315,7 +313,7 @@ def _auto_listen_state_path():
     override = os.environ.get("PI_DESKTOP_AUTO_LISTEN_STATE")
     if override:
         return Path(override)
-    return DATA_DIR / "auto_listen_after_reply.txt"
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PiDesktop" / "auto_listen_after_reply.txt"
 
 
 def _load_auto_listen_default() -> bool:
@@ -545,7 +543,7 @@ def parse_config_command(text):
             return {"setting": "capture", "value": True}
         return None
 
-    # Auto-listen after each reply (Win+H forced on once output is done).
+    # Auto-listen after each reply.
     if re.search(r"\b(?:(?:auto|automatically)\s*listen(?:ing)?|listen\s+after\s+(?:each\s+)?(?:reply|output|response)|keep\s+listening(?:\s+after\s+(?:reply|output))?|always\s+listen)\b", clean):
         if _CMD_TOGGLE_RE.search(clean):
             return {"setting": "auto_listen", "value": None}
@@ -677,12 +675,16 @@ def _norm_level_target(target):
 def log_line(message: str) -> None:
     """Append a tiny diagnostic line; never log speech or screen content."""
     try:
-        base = DATA_DIR
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PiDesktop"
         base.mkdir(parents=True, exist_ok=True)
         with (base / "mascot.log").open("a", encoding="utf-8") as fh:
             fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
     except Exception:
         pass
+
+
+class _MonitorInfo(c.Structure):
+    _fields_ = [("cbSize", w.DWORD), ("rcMonitor", w.RECT), ("rcWork", w.RECT), ("dwFlags", w.DWORD)]
 
 
 class _Win32Window:
@@ -693,6 +695,24 @@ class _Win32Window:
     user32.ShowWindow.argtypes = [w.HWND, c.c_int]
     user32.SetWindowPos.restype = w.BOOL
     user32.SetWindowPos.argtypes = [w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, c.c_uint]
+    user32.MonitorFromWindow.argtypes = [w.HWND, w.DWORD]
+    user32.MonitorFromWindow.restype = w.HMONITOR
+    user32.MonitorFromPoint.argtypes = [w.POINT, w.DWORD]
+    user32.MonitorFromPoint.restype = w.HMONITOR
+    user32.GetMonitorInfoW.argtypes = [w.HMONITOR, c.POINTER(_MonitorInfo)]
+    user32.GetMonitorInfoW.restype = w.BOOL
+
+    @classmethod
+    def work_area(cls, hwnd, point=None):
+        # MONITOR_DEFAULTTONEAREST works for negative virtual-screen coordinates.
+        monitor = (cls.user32.MonitorFromWindow(hwnd, 2) if point is None
+                   else cls.user32.MonitorFromPoint(w.POINT(*point), 2))
+        info = _MonitorInfo()
+        info.cbSize = c.sizeof(info)
+        if cls.user32.GetMonitorInfoW(monitor, c.byref(info)):
+            rc = info.rcWork
+            return rc.left, rc.top, rc.right, rc.bottom
+        return None
 
     @classmethod
     def top_level(cls, child_id: int) -> int:
@@ -707,7 +727,7 @@ class _Win32Window:
 
 
 class Mascot:
-    def __init__(self, root: tk.Tk, *, use_voice=True, on_command=None, on_history=None, on_quit=None, on_duplicate=None, on_restart=None, winh_send=None, winh_stop=None, capture_enabled=None, markdown_enabled=None, long_input_enabled=None, auto_listen_after_reply=None, on_set_model=None, on_set_thinking=None, on_abort=None, coordinator=None) -> None:
+    def __init__(self, root: tk.Tk, *, use_voice=True, on_command=None, on_history=None, on_quit=None, on_duplicate=None, on_restart=None, capture_enabled=None, markdown_enabled=None, long_input_enabled=None, auto_listen_after_reply=None, on_set_model=None, on_set_thinking=None, on_abort=None, coordinator=None) -> None:
         self.root = root
         self.on_command = on_command
         self.on_history = on_history
@@ -750,9 +770,6 @@ class Mascot:
         if auto_listen_after_reply is None:
             auto_listen_after_reply = _load_auto_listen_default()
         self.auto_listen_after_reply = bool(auto_listen_after_reply)
-        self.winh_send = winh_send or send_win_h
-        self.winh_stop = winh_stop or send_escape
-        self._ignore_esc_until = 0.0
         self.inbox = queue.Queue()
         self._visible_hwnd = None
         self._esc_prev = False
@@ -760,10 +777,8 @@ class Mascot:
         self.voice_active = False
         self.winh_active = False
         self.assistant_busy = False
-        self.winh_sent = False
         self.stt = None
-        self.winh_starting = None
-        self.winh_focus_retries = []
+        self._stt_starting = None
         self.input_window = None
         self.input_entry = None
         self.input_lines = 1
@@ -773,8 +788,10 @@ class Mascot:
         self.prev_foreground = 0
         self.window_h = CANVAS_H
         self.window_w = CANVAS_W
+        self._move_origin = None  # requested origin at the mascot's resting size
         self.caption_scroll = 0
         self.caption = ""
+        self._recent_prompts = []
         self._pre_listen_caption = ""
         self._pre_listen_until = 0.0
         self._pre_listen_scroll = 0
@@ -853,7 +870,7 @@ class Mascot:
             if self.capture_enabled:
                 self.set_caption("Hi! Press Alt+/ or say Hey Pi", 8)
             else:
-                self.set_caption("Hi! Press Alt+/ to summon", 8)
+                self.set_caption("Hi! Press Alt+/ to type a message", 8)
 
     def show(self):
         self.hidden = False
@@ -871,10 +888,10 @@ class Mascot:
             log_line(f"show-error {type(exc).__name__}: {exc}")
 
     def hide(self):
-        if self.winh_active:
+        self.hidden = True
+        if self.input_window is not None:
             self.end_winh_session(restore=False)
         self._stop_wake_listener()
-        self.hidden = True
         self.root.withdraw()
 
     def summon(self):
@@ -922,11 +939,11 @@ class Mascot:
                 self._start_wake_listener()
         else:
             self._stop_wake_listener()
-            if self.winh_active:
+            if self.input_window is not None:
                 self.end_winh_session(restore=False)
 
     def _start_wake_listener(self):
-        if not self.use_voice or self.closed or self.winh_active:
+        if not self.use_voice or self.closed or self.hidden or self.input_window is not None:
             return
         if self.coordinator is not None and not self.is_active:
             return
@@ -954,19 +971,17 @@ class Mascot:
         else:
             self.start_winh_session()
 
-    def cancel_listening(self, stop_winh=True):
+    def cancel_listening(self):
         if self.winh_active:
-            self.end_winh_session(stop_winh=stop_winh, restore_output=True)
+            self.end_winh_session(restore_output=True)
         else:
             self.voice_active = False
             self.set_state("idle")
             self._restore_previous_output()
 
     def _cancel_from_escape(self):
-        # Physical Esc is handled by Windows Voice Typing itself and stops
-        # Win+H. Sending Win+H again here would toggle it back ON, so don't.
-        if self.winh_active:
-            self.end_winh_session(stop_winh=False, restore_output=True)
+        if self.input_window is not None:
+            self.end_winh_session(restore_output=True)
         # Esc is also the Pi TUI stop control: abort a running desktop task.
         if self.assistant_busy:
             self._abort_task()
@@ -988,14 +1003,14 @@ class Mascot:
             self._aborting = False
 
     def _escape_edge(self):
-        """One physical Esc press: stop listening, or abort a running task."""
-        if self.winh_active:
+        """Close active input, or abort a task while the mascot has focus."""
+        if self.winh_active or (
+            (self.input_window is not None or self.assistant_busy) and self._own_foreground()
+        ):
             self._cancel_from_escape()
-        elif self.assistant_busy and self._own_foreground():
-            self._abort_task()
 
     def open_history(self):
-        if self.winh_active:
+        if self.input_window is not None:
             self.end_winh_session(restore=False)
         if self.on_history:
             self.on_history()
@@ -1003,32 +1018,26 @@ class Mascot:
             self.set_caption("History unavailable", 5)
 
     def _entry_escape(self, _event=None):
-        if time.monotonic() < self._ignore_esc_until:
-            return "break"
         self._cancel_from_escape()
         return "break"
 
-    def _stop_winh_via_escape(self):
-        # DeepSeek-STT edition: no Windows Voice Typing is involved; just stop
-        # the microphone capture session.
-        self._ignore_esc_until = time.monotonic() + 0.4
-        self._stop_stt()
-
     def _stt_on(self):
-        self.winh_starting = None
-        if not self.winh_active or self.closed:
+        self._stt_starting = None
+        if not self.winh_active or not self.capture_enabled or self.closed or self.hidden:
             return
         if self.stt is not None:
             return
         self.stt = VoiceSession(self._stt_emit)
         self.stt.start()
-        self.winh_sent = True
         log_line("stt-session-start")
 
     def _stt_emit(self, text):
         self.inbox.put({"type": "stt_text", "text": text})
 
     def _stop_stt(self):
+        pending, self._stt_starting = self._stt_starting, None
+        if pending is not None:
+            self.root.after_cancel(pending)
         session, self.stt = self.stt, None
         if session is not None:
             try:
@@ -1071,11 +1080,19 @@ class Mascot:
         text.pack(fill="both", expand=True, padx=8, pady=6)
         text.bind("<Escape>", self._entry_escape)
         text.bind("<Return>", lambda _e: (self._commit_input(), "break")[1])
-        text.bind("<Shift-Return>", lambda _e: None)
+        text.bind("<Shift-Return>", self._entry_newline)
         self.input_window = win
         self.input_entry = text
         self.input_lines = 1
         self.last_input_text = ""
+
+    def _entry_newline(self, event):
+        entry = event.widget
+        if entry.tag_ranges("sel"):
+            entry.delete("sel.first", "sel.last")
+        entry.insert("insert", "\n")
+        entry.see("insert")
+        return "break"
 
     def _input_desired_width(self):
         """Input window width that fits the longest typed line, within bounds."""
@@ -1099,14 +1116,14 @@ class Mascot:
             return
         self.root.update_idletasks()
         self.input_window.update_idletasks()
-        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
-        w = self._input_desired_width()
-        h = max(40, self.input_entry.winfo_reqheight() + 18)
+        area = self._work_area()
+        w = min(self._input_desired_width(), area[2] - area[0])
+        h = min(max(40, self.input_entry.winfo_reqheight() + 18), area[3] - area[1])
         x = self.root.winfo_x() + self._sprite_center_x() - w // 2
         y = self.root.winfo_y() - h - 8
-        if y < 8:
-            y = min(sh - h - 8, self.root.winfo_y() + self.window_h + 8)
-        x = max(8, min(sw - w - 8, x))
+        if y < area[1] and self.root.winfo_y() + self.window_h + 8 + h <= area[3]:
+            y = self.root.winfo_y() + self.window_h + 8
+        x, y = clamp_origin(area, x, y, w, h)
         self.input_window.geometry(f"{w}x{h}+{x}+{y}")
 
     def _resize_input_window(self):
@@ -1115,7 +1132,7 @@ class Mascot:
         try:
             self.input_entry.update_idletasks()
             info = self.input_entry.count("1.0", "end-1c", "displaylines")
-            lines = int(info[0]) if info else 1
+            lines = 1 + (int(info[0]) if info else 0)
         except Exception:
             lines = max(1, self.input_entry.get("1.0", "end-1c").count("\n") + 1)
         if self.long_input_enabled:
@@ -1143,7 +1160,7 @@ class Mascot:
             return ""
 
     def _force_input_focus(self):
-        """Force the mascot's voice input box into the foreground and focus it."""
+        """Bring the mascot's input box to the foreground and focus it."""
         win = self.input_window
         if win is None or self.input_entry is None or self.closed:
             return False
@@ -1169,57 +1186,50 @@ class Mascot:
             log_line(f"focus-failed fg={foreground_window()} hwnd={top_level(win.winfo_id())}")
         return ok
 
-    def _retry_input_focus(self):
-        if self.closed or not self.winh_active or self.input_window is None:
-            return
-        self._force_input_focus()
+    def _retry_input_focus(self, win):
+        if not self.closed and self.input_window is win:
+            self._force_input_focus()
 
     def _force_focus_sequence(self):
-        """Immediate forced focus plus short retries (Windows focus can lag)."""
-        self._force_input_focus()
-        for delay in (60, 180):
-            self.root.after(delay, self._retry_input_focus)
-
-    def _post_winh_focus(self):
-        if self.closed or not self.winh_active:
-            return
-        if self._force_input_focus():
-            log_line("winh-focus-ok")
-        else:
-            log_line("winh-focus-failed")
-
-    def start_winh_session(self, keep_caption=False):
-        if not self.capture_enabled:
-            self.show()
-            self.set_caption("Voice capture is disabled", 4)
-            return
-        if self.winh_active or self.closed:
-            return
-        if self.coordinator is not None:
-            self._claim_active()
-        self.show()
-        self._stop_wake_listener()  # release the microphone before Win+H opens it
-        self.winh_active = True
-        self.voice_active = True
-        self.winh_sent = False
-        now = time.monotonic()
-        self.last_input_change = now
-        self.last_input_activity = now
-        self._ensure_input_window()
-        self.input_entry.delete("1.0", "end")
-        self.last_input_text = ""
-        self._resize_input_window()
+        """Immediate forced focus plus a short retry if Windows lags."""
         win = self.input_window
-        win.deiconify()
-        win.lift()
-        win.attributes("-topmost", True)
-        win.update_idletasks()
+        if win is not None and not self._force_input_focus():
+            for delay in (60, 180):
+                self.root.after(delay, self._retry_input_focus, win)
+
+    def _open_input_window(self):
+        self.last_input_change = self.last_input_activity = time.monotonic()
+        self._ensure_input_window()
+        self._resize_input_window()
         self._force_focus_sequence()
         if (self.caption and not self.caption.startswith("Listening")
                 and self.caption != "Cancelled"):
             self._pre_listen_caption = self.caption
             self._pre_listen_until = self.caption_until
             self._pre_listen_scroll = self.caption_scroll
+
+    def open_text_input(self):
+        if self.closed:
+            return
+        self._claim_active()
+        self.show()
+        if self.input_window is not None:
+            self._force_focus_sequence()
+            return
+        self._open_input_window()
+        if not self.assistant_busy and self.state != "speaking":
+            self.set_caption(TEXT_INPUT_HINT, 10)
+
+    def start_winh_session(self, keep_caption=False):
+        if not self.capture_enabled or self.input_window is not None or self.closed:
+            return
+        if self.coordinator is not None:
+            self._claim_active()
+        self.show()
+        self._stop_wake_listener()  # release the microphone before dictation starts
+        self.winh_active = True
+        self.voice_active = True
+        self._open_input_window()
         was_speaking = self.state == "speaking"
         self.set_state("listening")
         if self.long_input_enabled:
@@ -1228,7 +1238,7 @@ class Mascot:
             self.set_caption("Listening… speak now · 60s silence ends", 65)
         if keep_caption and self._pre_listen_caption:
             # Auto-listen after a reply: keep the reply bubble on screen while
-            # the Win+H session opens underneath it (and don't cut TTS short).
+            # the dictation box opens underneath it (and don't cut TTS short).
             self.caption = self._pre_listen_caption
             self.caption_until = self._pre_listen_until
             self.caption_scroll = self._pre_listen_scroll
@@ -1237,55 +1247,13 @@ class Mascot:
             if was_speaking:
                 self.state = "speaking"
         # Let focus settle, then start the DeepSeek-STT microphone session.
-        self.root.after(140, self._stt_on)
+        self._stt_starting = self.root.after(140, self._stt_on)
 
-    def _winh_on(self):
-        # Normalize state first: stop any lingering Voice Typing with Escape,
-        # then start Win+H fresh into our focused box.
-        self.winh_starting = None
-        if not self.winh_active or self.closed:
-            return
-        self._force_input_focus()
-        self._stop_winh_via_escape()
-        self.winh_starting = self.root.after(120, self._winh_start)
-
-    def _winh_start(self):
-        if self.winh_starting is not None:
-            try:
-                self.root.after_cancel(self.winh_starting)
-            except Exception:
-                pass
-            self.winh_starting = None
-        if not self.winh_active or self.closed:
-            return
-        self._force_input_focus()
-        try:
-            ok = bool(self.winh_send())
-        except Exception as exc:
-            log_line(f"winh-send-error {type(exc).__name__}: {exc}")
-            ok = False
-        self.winh_sent = ok
-        if not ok:
-            self.end_winh_session("Win+H could not be triggered")
-            log_line("winh-send-failed")
-            return
-        self.root.after(160, self._post_winh_focus)
-
-    def end_winh_session(self, caption=None, restore=True, stop_winh=True, restore_output=False):
+    def end_winh_session(self, caption=None, restore=True, restore_output=False):
         if not self.winh_active and self.input_window is None:
             return
-        if self.winh_starting is not None:
-            try:
-                self.root.after_cancel(self.winh_starting)
-            except Exception:
-                pass
-            self.winh_starting = None
-        was_sent = self.winh_sent
-        self.winh_sent = False
         win, self.input_window = self.input_window, None
         self._stop_stt()
-        if was_sent and stop_winh:
-            self._stop_winh_via_escape()
         if win is not None:
             try:
                 win.destroy()
@@ -1295,15 +1263,17 @@ class Mascot:
         self.input_frame = None
         self.last_input_text = ""
         self.input_lines = 1
+        was_listening = self.winh_active
         self.winh_active = False
         self.voice_active = False
-        self.set_state("idle")
+        if was_listening:
+            self.set_state("idle")
         saved_caption = self._pre_listen_caption
         saved_scroll = self._pre_listen_scroll
         self._pre_listen_caption = ""
         self._pre_listen_until = 0.0
         self._pre_listen_scroll = 0
-        if restore_output:
+        if restore_output and (was_listening or self.caption in ("", TEXT_INPUT_HINT)):
             self._restore_previous_output(saved_caption, saved_scroll)
         elif caption:
             self.set_caption(caption, 4)
@@ -1313,23 +1283,22 @@ class Mascot:
             self.root.after(140, lambda h=prev: restore_foreground(h))
         self._start_wake_listener()
 
-    def _reassert_winh(self):
+    def _ensure_stt_started(self):
         """Keep the DeepSeek-STT microphone session running while listening."""
-        if self.stt is not None:
-            return
-        self.root.after(20, self._stt_on)
+        if self.stt is None and self._stt_starting is None:
+            self._stt_starting = self.root.after(20, self._stt_on)
 
     def _ensure_listening_after_output(self):
-        """Force mascot focus and Win+H on after every reply."""
+        """Resume dictation after a reply when voice capture is enabled."""
         if not self.auto_listen_after_reply or self.closed:
             return
         if not self.capture_enabled or self.hidden:
             return
+        if self.input_window is not None and not self.winh_active:
+            return  # never turn an open keyboard-only draft into dictation
         self.show()
         if self.winh_active and self.input_window is not None and self.input_entry is not None:
-            # Session is open: still force the mascot box to the foreground and
-            # re-assert Win+H (Escape first so Win+H cannot toggle dictation off).
-            self._reassert_winh()
+            self._ensure_stt_started()
             return
         if self.winh_active:
             # Session marked active but its input window is gone: rebuild it.
@@ -1337,7 +1306,7 @@ class Mascot:
             self.voice_active = False
         self.start_winh_session(keep_caption=True)
 
-    def _commit_input(self, explicit_text=None):
+    def _commit_input(self, explicit_text=None, *, display_text=None):
         if self.input_entry is None and explicit_text is None:
             return
         text = (explicit_text if explicit_text is not None else self._input_text()).strip()
@@ -1361,6 +1330,16 @@ class Mascot:
             return
         if self._handle_bot_command(text):
             return
+        target = parse_move(text)
+        if target is not None:
+            try:
+                self.move_self(target)
+            except (ValueError, RuntimeError, tk.TclError) as exc:
+                self.set_caption(str(exc), 5)
+            else:
+                if not self.assistant_busy and self.state != "speaking":
+                    self.set_caption("Mascot moved.", 4)
+            return
         command = " ".join(text.lower().split())
         if command in {"open history", "show history", "history", "open tui", "open the history", "open history tui"}:
             self.end_winh_session(restore=False)
@@ -1369,7 +1348,9 @@ class Mascot:
         # A prompt sent while busy interrupts the running task (like Esc
         # followed by new input in a Pi session); it is never stacked.
         self._aborting = False
-        self.set_caption("You: " + text, 10)
+        self._recent_prompts = (self._recent_prompts + [display_text or text])[-3:]
+        self.caption_scroll = 0
+        self._md_layout_dirty = self._bubble_dirty = True
         self.assistant_busy = True
         if not self.activity_kind:
             self._bubble_dirty = True
@@ -1382,7 +1363,7 @@ class Mascot:
             self.on_command(text)
 
     def _check_winh(self):
-        if not self.winh_active or self.input_entry is None:
+        if self.input_entry is None:
             return
         now = time.monotonic()
         text = self._input_text()
@@ -1392,27 +1373,58 @@ class Mascot:
             self.last_input_activity = now
             self._resize_input_window()
             return
+        if not self.winh_active:
+            return  # keyboard-only drafts never auto-send or time out
         stripped = text.strip()
         if stripped:
             cleaned, has_command = strip_end_prompt_command(stripped)
             if has_command and cleaned:
                 # Explicit end-of-prompt phrase (send / that's all / tell me now).
-                self._commit_input(cleaned)
+                self._commit_input(cleaned, display_text=stripped)
                 return
-            if not self.long_input_enabled:
-                idle = now - self.last_input_change
-                tail = stripped.rstrip("\"'”’)]}")
-                ends = bool(tail) and tail[-1] in ".?!。？！"
-                if ends and idle >= 1.0:
-                    self._commit_input()
-                    return
-                if idle >= 3.0:
-                    self._commit_input()
-                    return
+            if not self.long_input_enabled and now - self.last_input_change >= 3.0:
+                self._commit_input()
+                return
         idle_timeout = LONG_INPUT_IDLE_TIMEOUT if self.long_input_enabled else SILENCE_TIMEOUT
         if not self.assistant_busy and now - self.last_input_activity >= idle_timeout:
             self.end_winh_session("Voice session ended — say Hey Pi again")
 
+
+    def _work_area(self, point=None):
+        hwnd = self._visible_hwnd or _Win32Window.top_level(self.root.winfo_id())
+        return _Win32Window.work_area(hwnd, point) or (
+            0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight(),
+        )
+
+    def _moved_window_origin(self, width, height):
+        x, y = self._move_origin
+        return clamp_origin(self._work_area((x, y)), x + CANVAS_W - width, y + CANVAS_H - height,
+                            width, height)
+
+    def move_self(self, target):
+        """Move this mascot without focus changes, pointer input, or session changes."""
+        if self.hidden or self.closed:
+            raise ValueError("Show the mascot before moving it.")
+        if target == "home":
+            point = self.home_x, self.home_y
+        elif isinstance(target, tuple):
+            point = target
+        else:
+            point = snap_origin(self._work_area(), target, CANVAS_W, CANVAS_H)
+        previous = self._move_origin
+        self._move_origin = clamp_origin(self._work_area(point), *point, CANVAS_W, CANVAS_H)
+        x, y = self._moved_window_origin(self.window_w, self.window_h)
+        try:
+            # '+-N' in Tk geometry is a signed virtual-screen origin, not a right/bottom offset.
+            self.root.geometry(f"+{x}+{y}")
+            self.root.update_idletasks()
+            if (self.root.winfo_x(), self.root.winfo_y()) != (x, y):
+                raise RuntimeError("Windows did not confirm the requested mascot position.")
+        except (tk.TclError, RuntimeError):
+            self._move_origin = previous
+            raise
+        self._position_input_window()
+        return x, y
 
     def drag_start(self, event):
         self._claim_active()
@@ -1424,23 +1436,23 @@ class Mascot:
                 pass
 
     def drag_move(self, event):
+        self._move_origin = None
         x = event.x_root - self.drag[0]
         y = event.y_root - self.drag[1]
         self.root.geometry(f"+{x}+{y}")
-        if self.winh_active:
+        if self.input_window is not None:
             self._position_input_window()
 
     def _build_menu(self):
         menu = self.menu_widget
         menu.delete(0, "end")
-        menu.add_command(label="Type a message…", command=self.type_message)
-        if self.capture_enabled:
+        if self.capture_enabled and (self.winh_active or self.input_window is None):
             menu.add_command(
                 label="Stop listening" if self.winh_active else "Start listening",
                 command=self.listen_now,
             )
         else:
-            menu.add_command(label="Start listening", command=self.listen_now, state="disabled")
+            menu.add_command(label="Type a message", command=self.open_text_input)
         menu.add_command(
             label="Disable voice capture" if self.capture_enabled else "Enable voice capture",
             command=self.toggle_capture,
@@ -1456,14 +1468,11 @@ class Mascot:
         stt_menu = tk.Menu(menu, tearoff=0)
         self.stt_menu = stt_menu
         current_stt = get_engine_preference()
-        stt_menu.add_command(
-            label=f"{'✓ ' if current_stt == 'deepseek' else '   '}DeepSeek STT (cloud)",
-            command=lambda: self.set_stt_engine_choice("deepseek"),
-        )
-        stt_menu.add_command(
-            label=f"{'✓ ' if current_stt == 'whisper' else '   '}Local Whisper (offline)",
-            command=lambda: self.set_stt_engine_choice("whisper"),
-        )
+        for engine, label in ENGINE_LABELS.items():
+            stt_menu.add_command(
+                label=f"{'✓ ' if current_stt == engine else '   '}{label}",
+                command=lambda choice=engine: self.set_stt_engine_choice(choice),
+            )
         menu.add_cascade(label="Speech-to-text", menu=stt_menu)
         menu.add_separator()
 
@@ -1536,14 +1545,6 @@ class Mascot:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
-
-    def type_message(self):
-        # Typed chat must work without enabling the microphone.
-        if self.winh_active:
-            self.end_winh_session(restore=False, restore_output=True)
-        text = simpledialog.askstring("Pi Desktop", "Type your message:", parent=self.root)
-        if text is not None and not self.closed:
-            self._commit_input(text)
 
     def set_model_choice(self, provider: str, model_id: str):
         if self.on_set_model:
@@ -1619,9 +1620,12 @@ class Mascot:
             log_line(f"stt-pref-error {type(exc).__name__}: {exc}")
             self.set_caption("Could not switch speech-to-text engine", 4)
             return
-        log_line(f"stt-engine {selected}")
-        label = "DeepSeek STT" if selected == "deepseek" else "Local Whisper"
-        self.set_caption(f"Speech-to-text: {label}", 4)
+        active = get_engine_preference()
+        log_line(f"stt-engine saved={selected} active={active}")
+        if active != selected:
+            self.set_caption(f"Saved {ENGINE_LABELS[selected]}; PI_DESKTOP_STT_ENGINE overrides it", 7)
+        else:
+            self.set_caption(f"Speech-to-text: {ENGINE_LABELS[active]}", 4)
 
     def set_auto_listen_enabled(self, enabled: bool):
         enabled = bool(enabled)
@@ -1646,6 +1650,8 @@ class Mascot:
             else:
                 self.set_caption("Listening… speak now · 60s silence ends", 8)
         else:
+            if self.input_window is not None:
+                self._resize_input_window()
             self.set_caption("Long input mode enabled" if enabled else "Long input mode disabled", 4)
 
     def set_markdown_enabled(self, enabled: bool):
@@ -1677,7 +1683,7 @@ class Mascot:
                 self.state = prev_state
             else:
                 self.set_state("idle")
-                self.set_caption("Voice capture disabled", 4)
+                self.set_caption("Voice capture disabled — press Alt+/ to type", 5)
         else:
             self.use_voice = self.voice_hardware_allowed
             if not busy:
@@ -1962,7 +1968,7 @@ class Mascot:
             self.set_caption(caption, max(20, min(180, len(caption) // 3)))
             self.caption_scroll = scroll or 0
             self._bubble_dirty = True
-        elif self.caption.startswith("Listening") or self.caption == "Cancelled":
+        elif self.caption.startswith("Listening") or self.caption in ("Cancelled", TEXT_INPUT_HINT):
             self.set_caption("", 1)
 
     def set_caption(self, text, ttl=12):
@@ -1975,6 +1981,17 @@ class Mascot:
         self.caption_scroll = 0
         self.caption_until = time.monotonic() + ttl
 
+    def _display_caption(self):
+        if self._recent_prompts:
+            return "\n\n".join(f"You: {text}" for text in self._recent_prompts)
+        return self.caption
+
+    def _clear_recent_prompts(self):
+        if self._recent_prompts:
+            self._recent_prompts.clear()
+            self.caption_scroll = 0
+            self._md_layout_dirty = self._bubble_dirty = True
+
     def _drain(self):
         while True:
             try:
@@ -1985,16 +2002,15 @@ class Mascot:
             if kind == "summon":
                 if self.coordinator is not None and not self.is_active:
                     continue
-                self.show()
-                # Alt+/ only turns listening on; it never toggles an active
-                # session off. Escape is the explicit off control.
-                if self.capture_enabled:
-                    if not self.winh_active:
-                        self.start_winh_session()
-                    elif self.input_window is not None and self.input_entry is not None:
-                        # Input box already open: re-assert Win+H so Alt+/
-                        # still brings up Windows Voice Typing on demand.
-                        self._reassert_winh()
+                # Alt+/ opens or refocuses input; it never toggles it off.
+                if self.winh_active:
+                    self.show()
+                    self._force_focus_sequence()
+                    self._ensure_stt_started()
+                elif self.capture_enabled and self.input_window is None:
+                    self.start_winh_session()
+                else:
+                    self.open_text_input()
             elif kind == "stt_text":
                 if not self.winh_active or self.input_entry is None:
                     continue
@@ -2013,8 +2029,6 @@ class Mascot:
                 log_line("wake-detected")
                 if self.capture_enabled and not self.winh_active:
                     self.start_winh_session()
-            elif kind == "winh_off":
-                self.end_winh_session()
             elif kind == "state":
                 new_state = str(event.get("state", "idle"))
                 # Extension settles right after a reply; let the local speech
@@ -2032,6 +2046,7 @@ class Mascot:
                 elif new_state == "idle":
                     self.assistant_busy = False
                     self._aborting = False
+                    self._clear_recent_prompts()
                     self._clear_activity()
                     # Start the 60 s silence timer only after the bot finishes
                     # its reply/thinking, never while it is working.
@@ -2047,6 +2062,7 @@ class Mascot:
                 if not text:
                     continue
                 self.last_reply = text
+                self._clear_recent_prompts()
                 self._clear_activity()
                 self.set_caption(text, max(20, min(180, len(text) // 3)))
                 if tts_enabled():
@@ -2104,9 +2120,10 @@ class Mascot:
             elif kind == "error":
                 self.assistant_busy = False
                 self._aborting = False
+                self._clear_recent_prompts()
                 self._clear_activity()
                 self.last_input_activity = time.monotonic()
-                log_line("assistant-or-voice-error")
+                log_line(f"voice-error {event.get('message', '')}")
                 self.set_caption(str(event.get("message", "Voice error")), 8)
                 self.set_state("idle")
             elif kind == "wake-debug":
@@ -2264,13 +2281,14 @@ class Mascot:
             return
         self._md_layout_dirty = False
         rows = []
-        if not self.caption:
+        caption = self._display_caption()
+        if not caption:
             self._md_rows = []
             self._md_max_width = 0
             return
         max_width = self.window_w - 16 - 28
-        lines = self.caption.splitlines()
-        if not self.markdown_enabled:
+        lines = caption.splitlines()
+        if self._recent_prompts or not self.markdown_enabled:
             plain_rows = []
             for raw_line in (lines or [""]):
                 if not raw_line.strip():
@@ -2430,7 +2448,7 @@ class Mascot:
         return visible, used, has_above, has_below, bw
 
     def _target_height(self):
-        if not self.caption:
+        if not self.caption and not self._recent_prompts:
             if self.activity_kind:
                 return max(CANVAS_H, self._activity_zone() + self._bubble_clearance())
             return CANVAS_H
@@ -2448,9 +2466,10 @@ class Mascot:
         screen_w = int(self.root.winfo_screenwidth())
         max_w = max(CANVAS_W, min(CANVAS_W_MAX, screen_w - 40))
         desired = CANVAS_W
-        if self.caption:
-            length = len(self.caption)
-            line_count = self.caption.count("\n") + 1
+        caption = self._display_caption()
+        if caption:
+            length = len(caption)
+            line_count = caption.count("\n") + 1
             if length >= 700 or line_count >= 18:
                 desired = CANVAS_W_MAX
             elif length >= 360 or line_count >= 10:
@@ -2484,9 +2503,11 @@ class Mascot:
         self.window_h = target_h
         self.canvas.configure(height=target_h)
         y = max(0, bottom - target_h)
+        if self._move_origin is not None:
+            x, y = self._moved_window_origin(target_w, target_h)
         self.root.geometry(f"{self.window_w}x{target_h}+{x}+{y}")
         self._bubble_dirty = True
-        if self.winh_active:
+        if self.input_window is not None:
             self._position_input_window()
 
     def _on_wheel(self, event):
@@ -3507,7 +3528,7 @@ class Mascot:
                 )
 
     def _draw_bubble(self):
-        if not self.caption:
+        if not self.caption and not self._recent_prompts:
             return
         visible, used, has_above, has_below, bw = self._bubble_metrics()
         if not visible:
@@ -3582,8 +3603,7 @@ class Mascot:
         self._refresh_active()
         self.listener.poll()
         esc_down = self.listener.keys.escape_down()
-        if esc_down and not self._esc_prev and time.monotonic() >= self._ignore_esc_until \
-                and (self.coordinator is None or self.is_active):
+        if esc_down and not self._esc_prev and (self.coordinator is None or self.is_active):
             self._escape_edge()
         self._esc_prev = esc_down
         self._check_winh()
@@ -3611,12 +3631,7 @@ class Mascot:
             except Exception as exc:
                 log_line(f"unregister-error {type(exc).__name__}: {exc}")
         try:
-            if self.winh_starting is not None:
-                self.root.after_cancel(self.winh_starting)
-                self.winh_starting = None
-            if self.winh_sent:
-                self.winh_sent = False
-                self._stop_winh_via_escape()
+            self._stop_stt()
             if self.input_window is not None:
                 try:
                     self.input_window.destroy()

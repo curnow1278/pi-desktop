@@ -1,8 +1,8 @@
 """Offline wake-word listener for the Pi desktop mascot.
 
-Listens for local wake phrases ("Hey Pi", "Hey there", "Hey buddy", ...) using
-faster-whisper base.en by default, with Vosk / Porcupine fallback. After waking,
-the mascot starts its speech-to-text session.
+Only listens for English wake phrases ("Hey Pi", "Hey there", "Hey buddy", ...) using a tiny local Vosk
+grammar model. After waking, the microphone is released and the mascot hands
+command dictation to the STT session in the floating input box.
 
 All failures are reported as events. Missing audio devices or model files
 leave the mascot usable with the // shortcut.
@@ -15,8 +15,6 @@ import math
 import os
 from pathlib import Path
 import queue
-
-from pi_desktop.paths import DATA_DIR
 import re
 import threading
 
@@ -52,17 +50,18 @@ def model_path(language: str = "en") -> Path:
     override = os.environ.get(MODEL_ENV[lang])
     if override:
         return Path(override)
-    return DATA_DIR / "models" / MODEL_DIR_NAMES[lang]
+    base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+    return base / "PiDesktop" / "models" / MODEL_DIR_NAMES[lang]
 
 
 def porcupine_config():
     """Return (access_key, keyword_paths, builtin_keywords, sensitivities) or None.
 
     Configuration:
-      - Access key: PICOVOICE_ACCESS_KEY env, or %LOCALAPPDATA%/PiDesktopCompanion/picovoice_key.txt
+      - Access key: PICOVOICE_ACCESS_KEY env, or %LOCALAPPDATA%/PiDesktop/picovoice_key.txt
       - Custom .ppn paths: PI_DESKTOP_PORCUPINE_KEYWORD_PATH (semicolon separated),
         or hey_pi_windows.ppn / hey_there_windows.ppn / hi_there_windows.ppn files
-        in %LOCALAPPDATA%/PiDesktopCompanion/models/
+        in %LOCALAPPDATA%/PiDesktop/models/
       - Built-in fallback keyword for testing: PI_DESKTOP_PORCUPINE_KEYWORD=jarvis
       - Sensitivity: PI_DESKTOP_WAKE_SENSITIVITY (default 0.65)
     """
@@ -73,7 +72,7 @@ def porcupine_config():
     key = os.environ.get("PICOVOICE_ACCESS_KEY", "").strip()
     if not key:
         key_path = Path(os.environ.get("PI_DESKTOP_PICOVOICE_KEY_PATH") or
-                        (DATA_DIR / "picovoice_key.txt"))
+                        (Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PiDesktop" / "picovoice_key.txt"))
         try:
             key = key_path.read_text(encoding="utf-8").strip()
         except Exception:
@@ -89,7 +88,7 @@ def porcupine_config():
     raw_paths = os.environ.get("PI_DESKTOP_PORCUPINE_KEYWORD_PATH", "")
     paths = [p.strip().strip('"') for p in raw_paths.split(";") if p.strip()]
     if not paths:
-        model_dir = DATA_DIR / "models"
+        model_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PiDesktop" / "models"
         for name in ("hey_pi_windows.ppn", "hey_pi.ppn", "hey_there_windows.ppn", "hi_there_windows.ppn"):
             candidate = model_dir / name
             if candidate.exists():
@@ -105,7 +104,7 @@ def porcupine_config():
 
 
 def whisper_model_dir():
-    return DATA_DIR / "models" / "whisper"
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PiDesktop" / "models" / "whisper"
 
 
 def wake_engine_preference() -> str:

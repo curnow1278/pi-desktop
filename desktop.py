@@ -1,12 +1,18 @@
-"""Launch Pi Desktop (or its internal, dedicated history runner)."""
+"""Stable Windows entry point for Pi Desktop and its history subprocess."""
+
 import sys
 
-if __name__ == "__main__":
+
+def main():
     if sys.argv[1:2] == ["--history-runner"]:
-        from pi_desktop.features.history.runner import main
+        from pi_desktop.features.history.runner import main as run_history
 
-        raise SystemExit(main(sys.argv[2:]))
+        return run_history(sys.argv[2:])
 
-    from pi_desktop.app import main
+    from pi_desktop.kernel.app import main as run_desktop
 
-    main()
+    return run_desktop()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -5,11 +5,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import subprocess
+import sys
 
-from pi_desktop.features.setup.profile import load_settings
-from pi_desktop.integrations.pi.cli import available_models, desktop_env
-from pi_desktop.integrations.pi.rpc import tui_command
-from pi_desktop.paths import WORKSPACE_DIR
+from pi_desktop.integrations.pi.rpc import desktop_env, tui_command
+from pi_desktop.kernel.paths import WORKSPACE_DIR
 
 
 def main(args: list[str]) -> int:
@@ -21,10 +20,8 @@ def main(args: list[str]) -> int:
     pidfile.write_text(str(os.getpid()), encoding="utf-8")
     code = 1
     try:
-        prefs = load_settings()
-        if (prefs["provider"], prefs["model"]) not in available_models():
-            return 1
-        proc = subprocess.Popen(tui_command(session_id, prefs), cwd=str(WORKSPACE_DIR), env=desktop_env())
+        env = desktop_env()
+        proc = subprocess.Popen(tui_command(session_id), cwd=str(WORKSPACE_DIR), env=env)
         code = proc.wait()
     except Exception:
         code = 1
@@ -34,3 +31,7 @@ def main(args: list[str]) -> int:
         except Exception:
             pass
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -43,22 +43,6 @@ class FakeKeys:
         return False
 
 
-class FakeVoiceSession:
-    instances = []
-
-    def __init__(self, emit):
-        self.emit = emit
-        self.started = False
-        self.stop_calls = 0
-        self.instances.append(self)
-
-    def start(self):
-        self.started = True
-
-    def stop(self):
-        self.stop_calls += 1
-
-
 class ListenerTests(unittest.TestCase):
     def test_poll_fires_once_on_alt_slash(self):
         clock = FakeClock()
@@ -168,7 +152,7 @@ class VoiceHelpersTests(unittest.TestCase):
         self.assertIn("Done", clean)
 
     def test_tts_is_off_by_default(self):
-        from pi_desktop.features.voice import tts
+        import pi_desktop.features.voice.tts as tts
 
         old = os.environ.pop("PI_DESKTOP_TTS", None)
         try:
@@ -180,26 +164,69 @@ class VoiceHelpersTests(unittest.TestCase):
 
 class AssistantCommandTests(unittest.TestCase):
     def test_rpc_and_tui_commands_are_distinct_and_isolated(self):
-        from unittest.mock import patch
-        from pi_desktop.integrations.pi import rpc as assistant
+        import pi_desktop.integrations.pi.rpc as assistant
 
         sid = assistant.new_session_id()
-        self.assertNotEqual(sid, assistant.new_session_id())
-        prefs = {"provider": "example", "model": "vendor/model:latest", "thinking": "low"}
-        with patch.object(assistant, "pi_command", return_value=["node", "pi.js"]):
-            rpc = assistant.rpc_command(sid, prefs)
-            tui = assistant.tui_command(sid, prefs)
-        self.assertEqual(rpc, tui + ["--mode", "rpc"])
+        sid2 = assistant.new_session_id()
+        self.assertNotEqual(sid, sid2)
+        rpc = assistant.rpc_command(sid)
+        tui = assistant.tui_command(sid)
+        self.assertEqual(rpc.count("--mode"), 1)
+        self.assertIn("rpc", rpc)
+        self.assertNotIn("--mode", tui)
+        self.assertEqual(rpc.count("--session-id"), 1)
+        self.assertEqual(tui.count("--session-id"), 1)
         self.assertIn(sid, rpc)
-        self.assertEqual(rpc[rpc.index("--provider") + 1], "example")
-        self.assertEqual(rpc[rpc.index("--model") + 1], "vendor/model:latest")
-        for flag in ("--no-approve", "--no-extensions", "--no-mcp", "--no-context-files", "--offline"):
-            self.assertIn(flag, rpc)
+        self.assertIn(sid, tui)
+        self.assertEqual(rpc.count("--approve"), 1)
         prompt = rpc[rpc.index("--append-system-prompt") + 1]
-        for term in ("desktop_reminders", "desktop_diary", "Pi Desktop", "one JSONL file per session", sid):
+        self.assertIn(str(assistant.APP_DIR), prompt)
+        self.assertIn(str(assistant.SESSION_DIR), prompt)
+        self.assertIn("one JSONL file per session", prompt)
+        self.assertIn(sid, prompt)
+
+    def test_desktop_prompt_mentions_extensions_and_workspace(self):
+        import tempfile
+        import pi_desktop.integrations.pi.rpc as assistant
+
+        prompt = assistant.DESKTOP_SYSTEM_PROMPT
+        for term in ("desktop_reminders", "desktop_diary", "memory",
+                     'api("obsidian")', 'api("agent-desktop")',
+                     "Pi Desktop", "private", "calendar", "planning", "information lookup"):
             self.assertIn(term, prompt)
-        self.assertNotIn(str(assistant.SESSION_DIR), prompt)
+        self.assertNotEqual(assistant.WORKSPACE_DIR, assistant.APP_DIR)
+        with tempfile.TemporaryDirectory() as td:
+            old = os.environ.get("PI_DESKTOP_SETTINGS_PATH")
+            os.environ["PI_DESKTOP_SETTINGS_PATH"] = os.path.join(td, "assistant_settings.json")
+            try:
+                rpc = assistant.rpc_command("test-session")
+            finally:
+                if old is None:
+                    os.environ.pop("PI_DESKTOP_SETTINGS_PATH", None)
+                else:
+                    os.environ["PI_DESKTOP_SETTINGS_PATH"] = old
         self.assertIn(str(assistant.DESKTOP_EXTENSION), rpc)
+        self.assertNotIn("kestrel", " ".join(rpc).lower())
+        self.assertNotIn("kestrel", prompt.lower())
+        self.assertIn("deepseek-flash", rpc)
+        self.assertIn("low", rpc)
+        self.assertIn("--thinking", rpc)
+
+    def test_desktop_env_suppresses_kestrel_extension(self):
+        from unittest.mock import patch
+        import pi_desktop.integrations.pi.rpc as assistant
+
+        key = "SPARVERIUS_DISABLE_KESTREL_EXTENSION"
+        with patch.dict(os.environ, {key: "0"}):
+            env = assistant.desktop_env()
+            self.assertEqual(os.environ[key], "0")  # don't change the parent Pi
+        self.assertEqual(env[key], "1")  # disable the globally installed extension
+        self.assertEqual(env.get("SPARVERIUS_DISABLE_NOTIFICATIONS"), "1")
+        # Neither launch mode should explicitly add a local Kestrel extension.
+        for command in (assistant.rpc_command("sid-k"), assistant.tui_command("sid-k")):
+            extensions = [command[i + 1] for i, arg in enumerate(command) if arg == "--extension"]
+            self.assertEqual(extensions, [str(assistant.DESKTOP_EXTENSION)])
+            self.assertTrue(assistant.DESKTOP_EXTENSION.is_file())
 
     def test_tool_activity_labels(self):
         from pi_desktop.integrations.pi.rpc import tool_activity
@@ -209,6 +236,30 @@ class AssistantCommandTests(unittest.TestCase):
         self.assertEqual(tool_activity("grep", {"pattern": "TODO"}), ("Grepping", "TODO"))
         self.assertEqual(tool_activity("bash", {"command": "ls -la\necho hi"})[0], "Running command")
         self.assertEqual(tool_activity("desktop_reminders", {"action": "list"})[0], "Checking reminders")
+
+    def test_assistant_settings_persistence(self):
+        import tempfile
+        import pi_desktop.integrations.pi.rpc as assistant
+
+        with tempfile.TemporaryDirectory() as td:
+            settings = os.path.join(td, "assistant_settings.json")
+            old = os.environ.get("PI_DESKTOP_SETTINGS_PATH")
+            os.environ["PI_DESKTOP_SETTINGS_PATH"] = settings
+            try:
+                self.assertEqual(assistant.load_settings()["model"], "deepseek-flash")
+                self.assertEqual(assistant.load_settings()["thinking"], "low")
+                assistant.save_settings("deepseek", "deepseek-v4-pro", "high")
+                loaded = assistant.load_settings()
+                self.assertEqual(loaded, {"provider": "deepseek", "model": "deepseek-v4-pro", "thinking": "high"})
+                rpc = assistant.rpc_command("sid-check")
+                prompt_index = rpc.index("--append-system-prompt")
+                self.assertIn("deepseek-v4-pro", rpc[:prompt_index])
+                self.assertIn("high", rpc[:prompt_index])
+            finally:
+                if old is None:
+                    os.environ.pop("PI_DESKTOP_SETTINGS_PATH", None)
+                else:
+                    os.environ["PI_DESKTOP_SETTINGS_PATH"] = old
 
     def test_extract_assistant_text(self):
         from pi_desktop.integrations.pi.rpc import assistant_text
@@ -222,7 +273,7 @@ class AssistantCommandTests(unittest.TestCase):
     def test_abort_sends_clear_queue_then_abort(self):
         import io
         import json
-        from pi_desktop.integrations.pi import rpc as assistant
+        import pi_desktop.integrations.pi.rpc as assistant
 
         events = []
         app = assistant.Assistant(events.append)
@@ -253,7 +304,7 @@ class AssistantCommandTests(unittest.TestCase):
     def test_busy_prompt_interrupts_instead_of_queueing(self):
         import io
         import json
-        from pi_desktop.integrations.pi import rpc as assistant
+        import pi_desktop.integrations.pi.rpc as assistant
 
         events = []
         app = assistant.Assistant(events.append)
@@ -277,7 +328,7 @@ class AssistantCommandTests(unittest.TestCase):
         # replace the pending instruction instead of stacking or re-aborting.
         self.assertEqual([item["type"] for item in lines], ["clear_queue", "abort"])
         self.assertEqual(app._interrupt_text, "third part")
-        self.assertFalse(any(e.get("type") == "steering" for e in events))
+        self.assertEqual(events, [])  # no interruption notice to replace the user's text
 
         # Once the abort settles, only the newest instruction is submitted as
         # one normal fresh prompt (no steering behavior, nothing stacked).
@@ -295,7 +346,7 @@ class AssistantCommandTests(unittest.TestCase):
     def test_abort_restores_pending_interruption_to_input(self):
         import io
         import json
-        from pi_desktop.integrations.pi import rpc as assistant
+        import pi_desktop.integrations.pi.rpc as assistant
 
         events = []
         app = assistant.Assistant(events.append)
@@ -321,11 +372,40 @@ class AssistantCommandTests(unittest.TestCase):
         self.assertEqual([item["type"] for item in lines], ["clear_queue", "abort"])
 
 class MascotUiTests(unittest.TestCase):
+    def _voice_mascot(self, **kwargs):
+        import tkinter as tk
+        from unittest.mock import Mock, patch
+        import pi_desktop.features.chat.mascot as mascot
+
+        factory = self.enterContext(patch.object(mascot, "VoiceSession", side_effect=lambda _emit: Mock()))
+        self.enterContext(patch.object(mascot.Mascot, "_poll_voice_control"))
+        self.enterContext(patch.object(mascot.Mascot, "show"))
+        self.enterContext(patch.object(mascot.Mascot, "_force_input_focus", return_value=True))
+        self.enterContext(patch.object(mascot, "foreground_window", return_value=0))
+        self.enterContext(patch.object(mascot, "tts_enabled", return_value=False))
+        root = tk.Tk()
+        root.withdraw()
+        app = mascot.Mascot(root, use_voice=False, **kwargs)
+        self.addCleanup(app.shutdown)
+        app.listener.keys = FakeKeys([(False, False, 1)])
+        return app, factory
+
+    def _run_stt_timer(self, app):
+        # Run the specific Tcl callback scheduled in production, not the rest
+        # of the UI loop. The microphone factory remains mocked.
+        timer = app._stt_starting
+        self.assertIsNotNone(timer)
+        tk = app.root.tk
+        command, _ = tk.splitlist(tk.call("after", "info", timer))
+        tk.call("after", "cancel", timer)
+        tk.call(command)
+        self.assertIsNone(app._stt_starting)
+
     def test_renders_all_states_without_voice(self):
         if os.environ.get("CI") == "1":
             self.skipTest("Tk display not guaranteed on CI")
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
         root = tk.Tk()
         try:
@@ -390,205 +470,247 @@ class MascotUiTests(unittest.TestCase):
             self.assertFalse(triggered, raw)
             self.assertEqual(cleaned, raw)
 
-    def test_winh_session_and_history_command(self):
-        import tkinter as tk
-        from unittest.mock import patch
-        from pi_desktop.features.chat import mascot
+    def test_dictation_session_and_history_command(self):
+        commands, histories = [], []
+        app, factory = self._voice_mascot(
+            capture_enabled=True, long_input_enabled=False, on_command=commands.append,
+            on_history=lambda: histories.append((app.stt, app.input_window)),
+        )
 
-        FakeVoiceSession.instances = []
-        root = tk.Tk()
-        commands = []
-        histories = []
-        sends = []
-        stops = []
-        try:
-            root.withdraw()
-            patcher = patch.object(mascot, "VoiceSession", FakeVoiceSession)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-            app = mascot.Mascot(root, use_voice=False, capture_enabled=True, long_input_enabled=False,
-                                on_command=commands.append,
-                                on_history=lambda: histories.append(True),
-                                winh_send=lambda: (sends.append(True) or True),
-                                winh_stop=lambda: (stops.append(True) or True))
-            app.listener.keys = FakeKeys([(False, False, 1)] * 20)
-
-            def insert_text(value):
-                app.input_entry.insert("1.0", value)
-                app.last_input_text = value
-                app.last_input_change = time.monotonic() - 2.0
-
-            # // in idle starts the STT session; Windows Voice Typing is unused.
-            app.inbox.put({"type": "summon"})
+        def start(kind="summon"):
+            app.post_event({"type": kind})
             app._drain()
             self.assertTrue(app.winh_active)
-            self.assertIsNotNone(app.input_entry)
-            if app.input_window is not None:
-                app.input_window.withdraw()
-            app._stt_on()
-            self.assertEqual(len(FakeVoiceSession.instances), 1)
-            self.assertTrue(app.stt.started)
-            self.assertEqual(sends, [])
-            self.assertEqual(stops, [])
             self.assertEqual(app.state, "listening")
+            self._run_stt_timer(app)
+            app.stt.start.assert_called_once_with()
+            return app.stt
 
-            # Non-punctuation text waits 3 seconds; 2 s is not enough.
-            insert_text("what is on today")
-            app._check_winh()  # registers change, returns on change tick
-            app.last_input_change = time.monotonic() - 2.0
+        def transcribe(text, idle):
+            emit = factory.call_args.args[0]
+            emit(text)
+            app._drain()
+            app._check_winh()  # registers the change before testing the pause
+            app.last_input_change = time.monotonic() - idle
+            app._check_winh()
+
+        stt = start()
+        transcribe("what is on today", idle=2.0)
+        self.assertEqual(commands, [])
+        app.last_input_change = time.monotonic() - 3.1
+        app._check_winh()
+        self.assertEqual(commands, ["what is on today"])
+        self.assertEqual(app._input_text(), "")
+        self.assertEqual(app.state, "thinking")
+        self.assertIs(app.stt, stt)
+
+        app.post_event({"type": "state", "state": "idle"})
+        app._drain()
+        self.assertEqual(app.state, "listening")
+        transcribe("And tomorrow?", idle=2.9)
+        self.assertEqual(commands, ["what is on today"])
+        app.last_input_change = time.monotonic() - 3.1
+        app._check_winh()
+        self.assertEqual(commands, ["what is on today", "And tomorrow?"])
+
+        transcribe("and next week send it", idle=0)
+        self.assertEqual(commands, ["what is on today", "And tomorrow?", "and next week"])
+
+        # Alt+/ refocuses, without restarting a running microphone session.
+        app.post_event({"type": "summon"})
+        app._drain()
+        self.assertIs(app.stt, stt)
+        self.assertIsNone(app._stt_starting)
+        stt.stop.assert_not_called()
+        app._entry_escape()
+        stt.stop.assert_called_once_with()
+        self.assertFalse(app.winh_active)
+
+        stt = start("wake")
+        transcribe("open history", idle=4.1)
+        self.assertEqual(histories, [(None, None)])  # closed before history opens
+        stt.stop.assert_called_once_with()
+        self.assertFalse(app.winh_active)
+
+        stt = start()
+        transcribe("cancel", idle=4.1)
+        self.assertEqual(commands, ["what is on today", "And tomorrow?", "and next week"])
+        stt.stop.assert_called_once_with()
+        self.assertFalse(app.winh_active)
+
+        # Thinking time doesn't count toward the 60-second silence timeout.
+        stt = start()
+        transcribe("a task", idle=4.1)
+        self.assertEqual(commands[-1], "a task")
+        self.assertTrue(app.assistant_busy)
+        app.last_input_activity = time.monotonic() - 120.0
+        app._check_winh()
+        stt.stop.assert_not_called()
+        app.post_event({"type": "state", "state": "idle"})
+        app._drain()
+        self.assertFalse(app.assistant_busy)
+        app.last_input_activity = time.monotonic() - 61.0
+        app._check_winh()
+        stt.stop.assert_called_once_with()
+        self.assertFalse(app.winh_active)
+
+    def test_unfinished_task_shows_latest_three_prompts_with_spoken_end_phrase(self):
+        commands = []
+        app, _ = self._voice_mascot(capture_enabled=True, long_input_enabled=True,
+                                    auto_listen_after_reply=False, on_command=commands.append)
+        app.start_winh_session()
+        for text in ("old request", "second message", "third **message**"):
+            app._commit_input(text)
+
+        app.post_event({"type": "stt_text", "text": "check tomorrow, that's all."})
+        app._drain()
+        app._check_winh()  # register the new transcript
+        app._check_winh()  # submit via the end phrase, even in long mode
+        self.assertEqual(commands, ["old request", "second message", "third **message**", "check tomorrow"])
+
+        # A status event cannot replace the visible messages while work is unfinished.
+        app.post_event({"type": "notice", "message": "Starting assistant…"})
+        app._drain()
+        app._render()
+        shown = " ".join(app.canvas.itemcget(item, "text")
+                         for item in app.canvas.find_withtag("bubble") if app.canvas.type(item) == "text")
+        normalized = " ".join(shown.split())
+        self.assertIn("You: second message You: third **message** You: check tomorrow, that's all.", normalized)
+        self.assertNotIn("old request", shown)
+        self.assertNotIn("Starting assistant", shown)
+
+        app.post_event({"type": "reply", "text": "Here is the answer."})
+        app.post_event({"type": "state", "state": "idle"})
+        app._drain()
+        self.assertEqual(app._display_caption(), "Here is the answer.")
+        app._commit_input("next task")
+        self.assertEqual(app._display_caption(), "You: next task")
+        app.post_event({"type": "state", "state": "idle"})
+        app._drain()
+        self.assertEqual(app._display_caption(), "Here is the answer.")
+
+    def test_keyboard_input_works_without_voice_capture(self):
+        import _tkinter
+        import tkinter as tk
+        from unittest.mock import Mock, patch
+        import pi_desktop.features.chat.mascot as mascot
+
+        commands = []
+        abort = Mock()
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        with (patch.object(mascot, "VoiceEngine") as wake,
+              patch.object(mascot, "VoiceSession") as stt,
+              patch.object(mascot, "focus_window", return_value=True) as focus,
+              patch.object(mascot, "foreground_window", return_value=0),
+              patch.object(mascot, "tts_enabled", return_value=False),
+              patch.object(mascot.Mascot, "show"),
+              patch.object(mascot.Mascot, "_poll_voice_control")):
+            app = mascot.Mascot(root, capture_enabled=False, long_input_enabled=False,
+                                auto_listen_after_reply=True, on_command=commands.append,
+                                on_abort=abort)
+            app.listener.keys = FakeKeys([(False, False, 1)])
+
+            # A reply or a wake event must not open input or start the microphone.
+            app.post_event({"type": "reply", "text": "Previous reply."})
+            app.post_event({"type": "wake"})
+            app._drain()
+            self.assertIsNone(app.input_entry)
+            app._on_double_slash()
+            app._drain()
+            entry = app.input_entry
+            self.assertIsNotNone(entry)
+            self.assertFalse(app.winh_active)
+            self.assertFalse(app.voice_active)
+            self.assertFalse(app.capture_enabled)
+            focus.assert_called()
+
+            # Process focus/window events, not timers from the periodic UI loop.
+            for _ in range(2):
+                root.update_idletasks()
+                entry.focus_force()
+                while root.tk.dooneevent(_tkinter.WINDOW_EVENTS | _tkinter.DONT_WAIT):
+                    pass
+            self.assertIs(root.focus_get(), entry)
+            entry.insert("1.0", "A first line.")
+            entry.mark_set("insert", "end-1c")
+            entry.event_generate("<Shift-Return>")
+            self.assertEqual(app._input_text(), "A first line.\n")
+            entry.insert("insert", "Please keep the word send")
+            draft = app._input_text()
+            app._on_double_slash()  # refocus without clearing or replacing the draft
+            app.post_event({"type": "stt_text", "text": "stale transcription"})
+            app._drain()
+            self.assertIs(app.input_entry, entry)
+            self.assertEqual(app._input_text(), draft)
+            app._check_winh()
+            app.last_input_change = app.last_input_activity = time.monotonic() - 360
             app._check_winh()
             self.assertEqual(commands, [])
-            app.last_input_change = time.monotonic() - 3.1
-            app._check_winh()
-            self.assertEqual(commands, ["what is on today"])
+            self.assertGreaterEqual(app.input_lines, 2)
+
+            entry.event_generate("<Return>")
+            self.assertEqual(commands, ["A first line.\nPlease keep the word send"])
             self.assertEqual(app._input_text(), "")
-            self.assertEqual(app.state, "thinking")
-            self.assertTrue(app.winh_active)
-
-            # Assistant completes; active voice session keeps listening.
-            app.inbox.put({"type": "state", "state": "idle"})
-            app._drain()
-            self.assertEqual(app.state, "listening")
-            # Explicit end-of-prompt phrase sends immediately and strips phrase.
-            insert_text("and tomorrow send it")
-            app._check_winh()  # registers change
-            app._check_winh()
-            self.assertEqual(commands, ["what is on today", "and tomorrow"])
-            self.assertTrue(app.winh_active)
-
-            # // only turns listening on; while active it reuses the STT session.
-            app.inbox.put({"type": "summon"})
-            app._drain()
-            app._stt_on()
-            self.assertTrue(app.winh_active)
-            self.assertEqual(len(FakeVoiceSession.instances), 1)
-            # Esc stops the microphone session without toggling Windows dictation.
-            app._cancel_from_escape()
-            self.assertFalse(app.winh_active)
-            self.assertEqual(app.state, "idle")
-            self.assertEqual(len(FakeVoiceSession.instances), 1)
-            self.assertEqual(FakeVoiceSession.instances[0].stop_calls, 1)
-            self.assertEqual(sends, [])
-            self.assertEqual(stops, [])
-
-            # Start again; voice command "open history" stops STT then opens history.
-            app.inbox.put({"type": "wake"})
-            app._drain()
-            if app.input_window is not None:
-                app.input_window.withdraw()
-            app._stt_on()
-            insert_text("open history")
-            app._check_winh()
-            app.last_input_change = time.monotonic() - 4.1
-            app._check_winh()
-            self.assertEqual(histories, [True])
-            self.assertFalse(app.winh_active)
-
-            # Start again; cancel words discard and close the session.
-            app.inbox.put({"type": "summon"})
-            app._drain()
-            if app.input_window is not None:
-                app.input_window.withdraw()
-            app._stt_on()
-            insert_text("cancel")
-            app._check_winh()
-            app.last_input_change = time.monotonic() - 4.1
-            app._check_winh()
-            self.assertFalse(app.winh_active)
-            self.assertEqual(commands, ["what is on today", "and tomorrow"])
-
-            # Silence timeout (60 s) closes the session, but bot thinking time
-            # does not count toward the silence timer.
-            app.inbox.put({"type": "summon"})
-            app._drain()
-            if app.input_window is not None:
-                app.input_window.withdraw()
-            app._stt_on()
-            insert_text("a task")
-            app._check_winh()
-            app.last_input_change = time.monotonic() - 4.1
-            app._check_winh()
             self.assertTrue(app.assistant_busy)
-            app.last_input_activity = time.monotonic() - 120.0
-            app._check_winh()
-            self.assertTrue(app.winh_active)  # thinking time excluded
-            app.inbox.put({"type": "state", "state": "idle"})
+            app.post_event({"type": "reply", "text": "New reply."})
+            app.post_event({"type": "state", "state": "idle"})
             app._drain()
-            self.assertFalse(app.assistant_busy)
-            app.last_input_activity = time.monotonic() - 61.0
-            app._check_winh()
-            self.assertFalse(app.winh_active)
+            self.assertIs(app.input_entry, entry)
+            self.assertEqual(app.caption, "New reply.")
+            entry.insert("1.0", "Don't send this")
+            with patch.object(app, "_own_foreground", return_value=False):
+                app._escape_edge()
+            self.assertIs(app.input_entry, entry)  # Esc in a different app
+            entry.event_generate("<Escape>")
+            self.assertIsNone(app.input_entry)
+            self.assertEqual(app.caption, "New reply.")
+            self.assertEqual(len(commands), 1)
+            abort.assert_not_called()
 
-            app.closed = True
-            app.shutdown()
-        finally:
-            try:
-                root.destroy()
-            except Exception:
-                pass
+            app._build_menu()
+            self.assertEqual(app.menu_widget.entrycget(0, "label"), "Type a message")
+            app.menu_widget.invoke(0)
+            self.assertIsNotNone(app.input_entry)
+            app.hide()
+            self.assertIsNone(app.input_entry)
+            self.assertTrue(app.hidden)
+            self.assertFalse(app.capture_enabled)
+            wake.assert_not_called()
+            stt.assert_not_called()
 
-    def test_hide_ends_session_and_capture_is_opt_in(self):
-        import tkinter as tk
+    def test_hide_stops_dictation_and_wake_listener(self):
         from unittest.mock import patch
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
-        FakeVoiceSession.instances = []
-        root = tk.Tk()
-        sends = []
-        stops = []
-        try:
-            root.withdraw()
-            app = mascot.Mascot(root, use_voice=False, capture_enabled=False,
-                                winh_send=lambda: (sends.append(True) or True),
-                                winh_stop=lambda: (stops.append(True) or True))
-            app.listener.keys = FakeKeys([(False, False, 1)] * 20)
-            app.inbox.put({"type": "summon"})
+        with patch.object(mascot, "VoiceEngine") as wake:
+            app, factory = self._voice_mascot(capture_enabled=True)
+            app.use_voice = True  # allow the mocked wake listener to run
+            app._start_wake_listener()
+            wake.return_value.start.assert_called_once_with()
+            app.post_event({"type": "summon"})
             app._drain()
-            self.assertFalse(app.winh_active)
-            self.assertEqual(sends, [])
-            self.assertEqual(stops, [])
-            app.closed = True
-            app.shutdown()
+            wake.return_value.stop.assert_called_once_with()
+            self._run_stt_timer(app)
+            factory.assert_called_once()
+            stt = app.stt
+            stt.start.assert_called_once_with()
 
-            root2 = tk.Tk()
-            try:
-                root2.withdraw()
-                app2 = mascot.Mascot(root2, use_voice=False, capture_enabled=True,
-                                     winh_send=lambda: (sends.append(True) or True),
-                                     winh_stop=lambda: (stops.append(True) or True))
-                app2.listener.keys = FakeKeys([(False, False, 1)] * 20)
-                app2.inbox.put({"type": "summon"})
-                app2._drain()
-                if app2.input_window is not None:
-                    app2.input_window.withdraw()
-                with patch.object(mascot, "VoiceSession", FakeVoiceSession):
-                    app2._stt_on()
-                    self.assertTrue(app2.winh_active)
-                    app2.hide()
-                    self.assertFalse(app2.winh_active)
-                    self.assertTrue(app2.hidden)
-                    self.assertEqual(len(FakeVoiceSession.instances), 1)
-                    self.assertTrue(FakeVoiceSession.instances[0].started)
-                    self.assertEqual(FakeVoiceSession.instances[0].stop_calls, 1)
-                    self.assertEqual(sends, [])
-                    self.assertEqual(stops, [])
-                app2.closed = True
-                app2.shutdown()
-            finally:
-                try:
-                    root2.destroy()
-                except Exception:
-                    pass
-        finally:
-            try:
-                root.destroy()
-            except Exception:
-                pass
+            app.hide()
+            self.assertTrue(app.hidden)
+            self.assertFalse(app.winh_active)
+            self.assertIsNone(app.input_window)
+            self.assertIsNone(app.stt)
+            stt.stop.assert_called_once_with()
+            wake.assert_called_once()  # hiding must not restart wake detection
+            app.hide()
+            stt.stop.assert_called_once_with()
 
     def test_capture_toggle_persists_and_earmuff_renders(self):
         import tempfile
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
         old_env = os.environ.pop("PI_DESKTOP_VOICE_CAPTURE", None)
         with tempfile.TemporaryDirectory() as td:
@@ -628,7 +750,7 @@ class MascotUiTests(unittest.TestCase):
     def test_long_input_mode_toggle_persistence_and_behavior(self):
         import tempfile
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
         old_env = {k: os.environ.get(k) for k in ("PI_DESKTOP_LONG_INPUT", "PI_DESKTOP_LONG_INPUT_STATE")}
         for key in old_env:
@@ -639,16 +761,10 @@ class MascotUiTests(unittest.TestCase):
             try:
                 root = tk.Tk()
                 commands = []
-                sends = []
-                stops = []
                 try:
                     root.withdraw()
-                    app = mascot.Mascot(
-                        root, use_voice=False, capture_enabled=True,
-                        on_command=commands.append,
-                        winh_send=lambda: (sends.append(True) or True),
-                        winh_stop=lambda: (stops.append(True) or True),
-                    )
+                    app = mascot.Mascot(root, use_voice=False, capture_enabled=True,
+                                        on_command=commands.append)
                     app.listener.keys = FakeKeys([(False, False, 1)] * 30)
                     self.assertFalse(app.long_input_enabled)  # default off
                     menu = app._build_menu()
@@ -669,8 +785,6 @@ class MascotUiTests(unittest.TestCase):
                     app._drain()
                     if app.input_window is not None:
                         app.input_window.withdraw()
-                    app._winh_on()
-                    app._winh_start()
                     self.assertTrue(app.winh_active)
                     self.assertEqual(app.input_lines, mascot.LONG_INPUT_MIN_LINES)
 
@@ -744,52 +858,41 @@ class MascotUiTests(unittest.TestCase):
                     else:
                         os.environ[key] = value
 
-    def test_escape_stops_session_without_toggling_winh_back_on(self):
+    def test_escape_stops_dictation_and_cancels_pending_start(self):
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
 
-        FakeVoiceSession.instances = []
-        original = mascot.VoiceSession
-        mascot.VoiceSession = FakeVoiceSession
-        self.addCleanup(setattr, mascot, "VoiceSession", original)
-        root = tk.Tk()
-        sends = []
-        stops = []
-        commands = []
-        try:
-            root.withdraw()
-            app = mascot.Mascot(
-                root, use_voice=False, capture_enabled=True,
-                on_command=commands.append,
-                winh_send=lambda: (sends.append(True) or True),
-                winh_stop=lambda: (stops.append(True) or True),
-            )
-            app.listener.keys = FakeKeys([(False, False, 1)] * 20)
-            app.inbox.put({"type": "summon"})
-            app._drain()
-            if app.input_window is not None:
-                app.input_window.withdraw()
-            app._stt_on()
-            self.assertEqual(len(FakeVoiceSession.instances), 1)
-            self.assertTrue(FakeVoiceSession.instances[0].started)
-            app._cancel_from_escape()
-            self.assertFalse(app.winh_active)
-            self.assertEqual(FakeVoiceSession.instances[0].stop_calls, 1)
-            # Esc stops recording; Windows Voice Typing is never invoked.
-            self.assertEqual(sends, [])
-            self.assertEqual(stops, [])
-            app.closed = True
-            app.shutdown()
-        finally:
-            try:
-                root.destroy()
-            except Exception:
-                pass
+        app, factory = self._voice_mascot(capture_enabled=True)
+        app.post_event({"type": "summon"})
+        app._drain()
+        pending = app._stt_starting
+        self.assertIsNotNone(pending)
+        app._escape_edge()
+        with self.assertRaises(tk.TclError):
+            app.root.tk.call("after", "info", pending)
+        self.assertIsNone(app._stt_starting)
+        self.assertIsNone(app.input_window)
+        factory.assert_not_called()
+
+        app.post_event({"type": "summon"})
+        app._drain()
+        self._run_stt_timer(app)
+        factory.assert_called_once()
+        stt = app.stt
+        stt.start.assert_called_once_with()
+        app._escape_edge()
+        self.assertFalse(app.winh_active)
+        self.assertFalse(app.voice_active)
+        self.assertIsNone(app.input_window)
+        self.assertIsNone(app.stt)
+        self.assertIsNone(app._stt_starting)
+        self.assertEqual(app.state, "idle")
+        stt.stop.assert_called_once_with()
+        factory.assert_called_once()
 
     def test_markdown_toggle_and_larger_font(self):
         import tempfile
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
         old_env = os.environ.pop("PI_DESKTOP_MARKDOWN", None)
         with tempfile.TemporaryDirectory() as td:
@@ -828,7 +931,7 @@ class MascotUiTests(unittest.TestCase):
 
     def test_latex_and_dynamic_output_width(self):
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
         self.assertEqual(mascot.latex_to_unicode(r"\frac{a}{b}"), "a/b")
         self.assertEqual(mascot.latex_to_unicode(r"x^2 + \alpha \le \beta"), "x² + α ≤ β")
@@ -897,7 +1000,7 @@ class MascotUiTests(unittest.TestCase):
 
     def test_markdown_output_rendering(self):
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
         spans = mascot.parse_markdown_inline("**bold** and *italic* and `code` and [link](https://example.com)")
         self.assertEqual("".join(t for t, _ in spans), "bold and italic and code and link")
@@ -930,25 +1033,13 @@ class MascotUiTests(unittest.TestCase):
 
     def test_cloud_activity_and_idle_clears_activity(self):
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
         root = tk.Tk()
         try:
             root.withdraw()
-            sends = []
-            stops = []
-            app = mascot.Mascot(
-                root, use_voice=False, capture_enabled=True,
-                winh_send=lambda: (sends.append(True) or True),
-                winh_stop=lambda: (stops.append(True) or True),
-            )
+            app = mascot.Mascot(root, use_voice=False, capture_enabled=False)
             app.listener.keys = FakeKeys([(False, False, 1)] * 20)
-            app.inbox.put({"type": "summon"})
-            app._drain()
-            if app.input_window is not None:
-                app.input_window.withdraw()
-            app._winh_on()
-            app._winh_start()
 
             # Thinking cloud shows at most the latest 5 lines.
             thought = " ".join(f"thought{i}" for i in range(90))
@@ -1016,7 +1107,7 @@ class MascotUiTests(unittest.TestCase):
     def test_voice_config_commands(self):
         import tempfile
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
         old_env = {k: os.environ.get(k) for k in (
             "PI_DESKTOP_LONG_INPUT_STATE", "PI_DESKTOP_MARKDOWN_STATE", "PI_DESKTOP_CAPTURE_STATE")}
@@ -1137,7 +1228,7 @@ class MascotUiTests(unittest.TestCase):
 
     def test_bot_lifecycle_commands(self):
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
         root = tk.Tk()
         calls = []
@@ -1186,7 +1277,7 @@ class MascotUiTests(unittest.TestCase):
 
     def test_model_and_thinking_right_click_menu(self):
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
         root = tk.Tk()
         chosen_models = []
@@ -1232,7 +1323,7 @@ class MascotUiTests(unittest.TestCase):
 
     def test_tool_typing_station_animation(self):
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
         root = tk.Tk()
         try:
@@ -1279,94 +1370,65 @@ class MascotUiTests(unittest.TestCase):
                 pass
 
     def test_auto_listen_after_reply_default_and_toggle(self):
-        import tempfile
-        import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
 
-        old_env = {k: os.environ.get(k) for k in ("PI_DESKTOP_AUTO_LISTEN", "PI_DESKTOP_AUTO_LISTEN_STATE")}
-        for key in old_env:
-            os.environ.pop(key, None)
-        FakeVoiceSession.instances = []
-        from pi_desktop.features.chat import mascot
-        original = mascot.VoiceSession
-        mascot.VoiceSession = FakeVoiceSession
-        self.addCleanup(setattr, mascot, "VoiceSession", original)
-        with tempfile.TemporaryDirectory() as td:
-            os.environ["PI_DESKTOP_AUTO_LISTEN_STATE"] = os.path.join(td, "auto_listen.txt")
-            root = tk.Tk()
-            sends, stops = [], []
-            try:
-                root.withdraw()
-                app = mascot.Mascot(
-                    root, use_voice=False, capture_enabled=True,
-                    winh_send=lambda: (sends.append(True) or True),
-                    winh_stop=lambda: (stops.append(True) or True),
-                )
-                app.listener.keys = FakeKeys([(False, False, 1)] * 20)
-                self.assertTrue(app.auto_listen_after_reply)
+        state = Path(self.enterContext(TemporaryDirectory())) / "auto_listen.txt"
+        self.enterContext(patch.dict(os.environ, {"PI_DESKTOP_AUTO_LISTEN_STATE": str(state)}))
+        os.environ.pop("PI_DESKTOP_AUTO_LISTEN", None)
+        app, factory = self._voice_mascot(capture_enabled=True)
+        self.assertTrue(app.auto_listen_after_reply)
+        self.assertIn("Auto-listen: on", app._config_status_text())
 
-                # Reply with no active session: Win+H opens, reply stays visible.
-                app.inbox.put({"type": "reply", "text": "Auto listen reply."})
-                app._drain()
-                self.assertTrue(app.winh_active)
-                self.assertEqual(app.caption, "Auto listen reply.")
-                self.assertIn("Auto-listen: on", app._config_status_text())
-                app._stt_on()
-                self.assertEqual(len(FakeVoiceSession.instances), 1)
-                self.assertTrue(FakeVoiceSession.instances[0].started)
-                self.assertEqual(sends, [])
-                self.assertEqual(stops, [])
+        def reply(text):
+            app.post_event({"type": "reply", "text": text})
+            app._drain()
+            self.assertEqual(app.caption, text)
 
-                # Reply while already listening reuses the active microphone session.
-                app.inbox.put({"type": "reply", "text": "Second reply."})
-                app._drain()
-                self.assertTrue(app.winh_active)
-                self.assertEqual(app.caption, "Second reply.")
-                app._stt_on()
-                self.assertEqual(len(FakeVoiceSession.instances), 1)
-                self.assertEqual(FakeVoiceSession.instances[0].stop_calls, 0)
+        reply("Auto listen reply.")
+        self.assertTrue(app.winh_active)
+        pending = app._stt_starting
+        self.assertIsNotNone(pending)
+        reply("Reply before microphone startup.")
+        self.assertEqual(app._stt_starting, pending)  # don't schedule a second start
+        self._run_stt_timer(app)
+        stt = app.stt
+        stt.start.assert_called_once_with()
 
-                # Voice command turns it off and persists the preference.
-                self.assertTrue(app._handle_config_command("turn off auto listen after reply"))
-                self.assertFalse(app.auto_listen_after_reply)
-                with open(os.environ["PI_DESKTOP_AUTO_LISTEN_STATE"], encoding="utf-8") as fh:
-                    self.assertEqual(fh.read().strip(), "0")
-                app._cancel_from_escape()
-                self.assertFalse(app.winh_active)
-                app.inbox.put({"type": "reply", "text": "No auto listen."})
-                app._drain()
-                self.assertFalse(app.winh_active)
-                self.assertEqual(app.caption, "No auto listen.")
-                self.assertTrue(app._handle_config_command("auto listen on"))
-                self.assertTrue(app.auto_listen_after_reply)
-                app.closed = True
-                app.shutdown()
-            finally:
-                try:
-                    root.destroy()
-                except Exception:
-                    pass
-            for key, value in old_env.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
+        reply("Reply while listening.")
+        self.assertTrue(app.winh_active)
+        self.assertIs(app.stt, stt)
+        self.assertIsNone(app._stt_starting)
+        factory.assert_called_once()
+        stt.stop.assert_not_called()
+
+        self.assertTrue(app._handle_config_command("turn off auto listen after reply"))
+        self.assertFalse(app.auto_listen_after_reply)
+        self.assertEqual(state.read_text(encoding="utf-8").strip(), "0")
+        app._entry_escape()
+        stt.stop.assert_called_once_with()
+        reply("No auto listen.")
+        self.assertFalse(app.winh_active)
+        self.assertIsNone(app._stt_starting)
+        factory.assert_called_once()
+        self.assertTrue(app._handle_config_command("auto listen on"))
+        self.assertTrue(app.auto_listen_after_reply)
+        self.assertEqual(state.read_text(encoding="utf-8").strip(), "1")
 
     def test_escape_keeps_previous_output_instead_of_cancelled(self):
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
         root = tk.Tk()
         try:
             root.withdraw()
-            app = mascot.Mascot(root, use_voice=False, capture_enabled=True,
-                                winh_send=lambda: True, winh_stop=lambda: None)
+            app = mascot.Mascot(root, use_voice=False, capture_enabled=True, auto_listen_after_reply=True)
             app.listener.keys = FakeKeys([(False, False, 1)] * 20)
             app.inbox.put({"type": "reply", "text": "The previous answer stays here."})
             app._drain()
             app._render()
             self.assertEqual(app.caption, "The previous answer stays here.")
-            # Auto-listen default: the reply keeps Win+H listening open.
+            # Auto-listen keeps dictation open while the reply remains visible.
             self.assertTrue(app.winh_active)
 
             app.inbox.put({"type": "summon"})
@@ -1397,14 +1459,13 @@ class MascotUiTests(unittest.TestCase):
 
     def test_dynamic_output_and_input(self):
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
         root = tk.Tk()
         commands = []
         try:
             root.withdraw()
-            app = mascot.Mascot(root, use_voice=False, capture_enabled=True, on_command=commands.append,
-                                winh_send=lambda: True)
+            app = mascot.Mascot(root, use_voice=False, capture_enabled=True, on_command=commands.append)
             app.listener.keys = FakeKeys([(False, False, 1)] * 20)
 
             # Long output: full text is retained and the window grows upward.
@@ -1437,7 +1498,6 @@ class MascotUiTests(unittest.TestCase):
             app._drain()
             if app.input_window is not None:
                 app.input_window.withdraw()
-            app._winh_on()
             app.input_entry.insert("1.0", "\n".join(f"line {i}" for i in range(6)))
             app._check_winh()
             self.assertGreaterEqual(app.input_lines, 2)
@@ -1455,7 +1515,7 @@ class EscapeAbortTests(unittest.TestCase):
         if os.environ.get("CI") == "1":
             self.skipTest("Tk display not guaranteed on CI")
         import tkinter as tk
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
 
         aborts = []
 
@@ -1500,7 +1560,7 @@ class EscapeAbortTests(unittest.TestCase):
 
 class MultiBotTests(unittest.TestCase):
     def test_slot_positions_march_left_then_up(self):
-        from pi_desktop.instances import slot_position
+        from pi_desktop.kernel.instances import slot_position
 
         home = slot_position(0, 1440, 960)
         second = slot_position(1, 1440, 960)
@@ -1518,7 +1578,7 @@ class MultiBotTests(unittest.TestCase):
 
     def test_registry_slots_unique_and_pruned(self):
         import tempfile
-        from pi_desktop.instances import Coordinator
+        from pi_desktop.kernel.instances import Coordinator
 
         with tempfile.TemporaryDirectory() as td:
             a = Coordinator(pid=os.getpid(), directory=td, session_id="s1")
@@ -1537,7 +1597,7 @@ class MultiBotTests(unittest.TestCase):
 
     def test_restart_preferred_slot_reused(self):
         import tempfile
-        from pi_desktop.instances import Coordinator
+        from pi_desktop.kernel.instances import Coordinator
 
         with tempfile.TemporaryDirectory() as td:
             a = Coordinator(pid=os.getpid(), directory=td, session_id="s1")
@@ -1563,7 +1623,7 @@ class MultiBotTests(unittest.TestCase):
 
     def test_active_bot_election_and_takeover(self):
         import tempfile
-        from pi_desktop.instances import Coordinator
+        from pi_desktop.kernel.instances import Coordinator
 
         with tempfile.TemporaryDirectory() as td:
             a = Coordinator(pid=os.getpid(), directory=td, session_id="s1")
@@ -1586,7 +1646,8 @@ class MultiBotTests(unittest.TestCase):
     def test_standalone_mascot_stays_active_and_ignores_coordinator_api(self):
         # Mascots created without a coordinator (tests/standalone) must not touch
         # shared active-bot state and always keep local // handling.
-        from pi_desktop.features.chat import mascot
+        import pi_desktop.features.chat.mascot as mascot
+        from test_mascot import FakeKeys
 
         root = __import__("tkinter").Tk()
         try:

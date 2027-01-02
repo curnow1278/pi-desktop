@@ -1,8 +1,4 @@
-"""Programmatic Win+H trigger and focus helpers for the mascot voice overlay.
-
-The mascot's Entry owns keyboard focus while a voice session is active.
-Win+H (Windows Voice Typing) inserts dictation into that focused text field.
-"""
+"""Windows foreground and focus helpers for the mascot's input box."""
 
 from __future__ import annotations
 
@@ -11,8 +7,6 @@ from ctypes import wintypes as w
 
 user32 = c.WinDLL("user32", use_last_error=True)
 
-user32.SendInput.argtypes = [w.UINT, c.c_void_p, c.c_int]
-user32.SendInput.restype = w.UINT
 user32.GetForegroundWindow.restype = w.HWND
 user32.GetForegroundWindow.argtypes = []
 user32.SetForegroundWindow.restype = w.BOOL
@@ -40,70 +34,6 @@ user32.keybd_event.argtypes = [w.BYTE, w.BYTE, w.DWORD, c.c_void_p]
 
 kernel32 = c.WinDLL("kernel32", use_last_error=True)
 kernel32.GetCurrentThreadId.restype = w.DWORD
-
-
-class MOUSEINPUT(c.Structure):
-    _fields_ = [
-        ("dx", w.LONG), ("dy", w.LONG), ("mouseData", w.DWORD), ("dwFlags", w.DWORD),
-        ("time", w.DWORD), ("dwExtraInfo", c.c_void_p),
-    ]
-
-
-class KEYBDINPUT(c.Structure):
-    _fields_ = [
-        ("wVk", w.WORD), ("wScan", w.WORD), ("dwFlags", w.DWORD),
-        ("time", w.DWORD), ("dwExtraInfo", c.c_void_p),
-    ]
-
-
-class _INPUTUNION(c.Union):
-    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
-
-
-class INPUT(c.Structure):
-    _fields_ = [("type", w.DWORD), ("u", _INPUTUNION)]
-
-
-KEYEVENTF_KEYUP = 0x0002
-VK_LWIN = 0x5B
-SCAN_LWIN = 0x5B
-VK_H = 0x48
-SCAN_H = 0x23
-
-
-def _send_inputs(events) -> bool:
-    array = (INPUT * len(events))()
-    for i, (vk, scan, flags) in enumerate(events):
-        array[i].type = 1
-        array[i].u.ki = KEYBDINPUT(vk, scan, flags, 0, None)
-    c.set_last_error(0)
-    return user32.SendInput(len(events), c.cast(array, c.c_void_p), c.sizeof(INPUT)) == len(events)
-
-
-def send_win_h() -> bool:
-    """Send a synthetic Win+H chord (starts Windows Voice Typing when off)."""
-    return _send_inputs([
-        (VK_LWIN, SCAN_LWIN, 0),
-        (VK_H, SCAN_H, 0),
-        (VK_H, SCAN_H, KEYEVENTF_KEYUP),
-        (VK_LWIN, SCAN_LWIN, KEYEVENTF_KEYUP),
-    ])
-
-
-VK_ESCAPE = 0x1B
-SCAN_ESCAPE = 0x01
-
-
-def send_escape() -> bool:
-    """Send Escape into the focused text box; Voice Typing stops if active.
-
-    Unlike another Win+H chord, Escape is idempotent: if Voice Typing is
-    already stopped it does not turn dictation back on.
-    """
-    return _send_inputs([
-        (VK_ESCAPE, SCAN_ESCAPE, 0),
-        (VK_ESCAPE, SCAN_ESCAPE, KEYEVENTF_KEYUP),
-    ])
 
 
 def foreground_window() -> int:

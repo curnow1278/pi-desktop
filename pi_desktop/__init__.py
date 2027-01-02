@@ -1,1 +1,1 @@
-"""Pi Desktop's Windows companion app and bundled tools."""
+"""Pi Desktop DeepSeek — Windows mascot and its dedicated Pi session."""

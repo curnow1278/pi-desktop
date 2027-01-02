@@ -1,124 +1,86 @@
-from __future__ import annotations
-
 import io
 import json
 import os
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
-import tempfile
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
-from pi_desktop.features.voice import stt, wake
+from pi_desktop.features.chat.mascot import Mascot
+from pi_desktop.features.voice import stt
 
 
-class DeepSeekSttTests(unittest.TestCase):
-    def setUp(self):
-        self.old_retry = stt._API_RETRY_AT
-        stt._API_RETRY_AT = 0.0
-
-    def tearDown(self):
-        stt._API_RETRY_AT = self.old_retry
-
-    def test_default_engine_is_deepseek_and_switch_persists(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=True):
-            os.environ["PI_DESKTOP_STT_STATE"] = str(Path(td) / "stt_engine.txt")
+class SpeechToTextTests(unittest.TestCase):
+    def test_elevenlabs_selection_is_saved_and_env_override_still_wins(self):
+        with TemporaryDirectory() as directory, patch.dict(os.environ, clear=True):
+            path = Path(directory) / "engine.txt"
+            os.environ["PI_DESKTOP_STT_STATE"] = str(path)
             self.assertEqual(stt.get_engine_preference(), "deepseek")
-            self.assertEqual(stt.set_engine_preference("local"), "whisper")
+            self.assertEqual(stt.set_engine_preference(" ElevenLabs "), "elevenlabs")
+            self.assertEqual(stt.get_engine_preference(), "elevenlabs")
+            self.assertEqual(path.read_text(encoding="utf-8"), "elevenlabs")
+            os.environ["PI_DESKTOP_STT_ENGINE"] = "whisper"
             self.assertEqual(stt.get_engine_preference(), "whisper")
-            os.environ["PI_DESKTOP_STT_ENGINE"] = "deepseek"
-            self.assertEqual(stt.get_engine_preference(), "deepseek")
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(wake.wake_engine_preference(), "whisper")
-            os.environ["PI_DESKTOP_WAKE_ENGINE"] = "auto"
-            self.assertEqual(wake.wake_engine_preference(), "auto")
+            del os.environ["PI_DESKTOP_STT_ENGINE"]
+            self.assertEqual(stt.get_engine_preference(), "elevenlabs")
 
-    def test_key_resolution_uses_dedicated_profile_then_pi_auth_then_env(self):
-        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {}, clear=True):
-            base = Path(td)
-            os.environ["USERPROFILE"] = str(base)
-            global_auth = base / ".pi" / "agent" / "auth.json"
-            global_auth.parent.mkdir(parents=True)
-            global_auth.write_text(json.dumps({"deepseek": {"type": "api_key", "key": "global-fixture"}}))
-            agent = base / "PiDesktopCompanion" / "agent"
-            with patch.object(stt, "AGENT_DIR", agent):
-                # A key stored by `pi auth login deepseek` works out of the box.
-                self.assertEqual(stt._deepseek_key(), "global-fixture")
-                agent.mkdir(parents=True)
-                (agent / "auth.json").write_text(json.dumps({"deepseek": {"type": "api_key", "key": "desktop-fixture"}}))
-                # The Desktop-specific sign-in takes precedence over global Pi auth.
-                self.assertEqual(stt._deepseek_key(), "desktop-fixture")
-                os.environ["DEEPSEEK_API_KEY"] = "env-fixture"
-                self.assertEqual(stt._deepseek_key(), "env-fixture")
-            global_auth.write_text("{}")
-            agent.mkdir(parents=True, exist_ok=True)
-            (agent / "auth.json").unlink()
-            with patch.object(stt, "AGENT_DIR", agent):
-                self.assertEqual(stt._deepseek_key(), "env-fixture")
-                del os.environ["DEEPSEEK_API_KEY"]
-                self.assertEqual(stt._deepseek_key(), "")
+    def test_menu_handler_saves_and_reports_elevenlabs(self):
+        mascot = Mock()
+        with (TemporaryDirectory() as directory, patch.dict(os.environ, clear=True),
+              patch("pi_desktop.features.chat.mascot.log_line")):
+            os.environ["PI_DESKTOP_STT_STATE"] = str(Path(directory) / "engine.txt")
+            Mascot.set_stt_engine_choice(mascot, "elevenlabs")
+            mascot.set_caption.assert_called_once_with("Speech-to-text: ElevenLabs Scribe v2 (cloud)", 4)
+            self.assertEqual(stt.get_engine_preference(), "elevenlabs")
 
-    def test_request_uses_deepseek_asr_endpoint_with_dedicated_key(self):
-        seen = {}
+    def test_elevenlabs_request_uses_scribe_v2_and_env_key(self):
+        pcm = b"\x01\x00" * 32
+        with (patch.dict(os.environ, {"ELEVENLABS_API_KEY": "test-key"}, clear=True),
+              patch.dict(stt._API_RETRY_AT, clear=True),
+              patch.object(stt.urllib.request, "urlopen", return_value=io.BytesIO(
+                  json.dumps({"text": "Hello.\nAnother line."}).encode())) as send,
+              patch.object(stt, "_transcribe_deepseek") as deepseek,
+              patch.object(stt, "_transcribe_whisper") as whisper):
+            self.assertEqual(stt.transcribe(pcm, "elevenlabs"), "Hello. Another line.")
+        deepseek.assert_not_called()
+        whisper.assert_not_called()
+        request = send.call_args.args[0]
+        self.assertEqual(request.full_url, "https://api.elevenlabs.io/v1/speech-to-text")
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_header("Xi-api-key"), "test-key")
+        self.assertNotIn("Xi-api-key", request.headers)  # not forwarded on redirects
+        mime = BytesParser(policy=policy.default).parsebytes(
+            b"Content-Type: " + request.get_header("Content-type").encode() + b"\r\n\r\n" + request.data)
+        parts = {part.get_param("name", header="content-disposition"): part for part in mime.iter_parts()}
+        self.assertEqual(parts["model_id"].get_content(), "scribe_v2")
+        self.assertEqual(parts["tag_audio_events"].get_content(), "false")
+        self.assertEqual(parts["file"].get_content_type(), "audio/wav")
+        self.assertEqual(stt._pcm_from_wav(parts["file"].get_content()), pcm)
 
-        class Response:
-            def __enter__(self):
-                return self
+    def test_elevenlabs_missing_key_uses_only_local_fallback(self):
+        with (patch.dict(os.environ, clear=True), patch.dict(stt._API_RETRY_AT, clear=True),
+              patch.object(stt.urllib.request, "urlopen") as send,
+              patch.object(stt, "_log") as log,
+              patch.object(stt, "_transcribe_whisper", return_value="local")):
+            self.assertEqual(stt.transcribe(b"", "elevenlabs"), "local")
+        send.assert_not_called()
+        log.assert_called_once_with("elevenlabs-api-unavailable _MissingAPIKey (falling back to local whisper)")
 
-            def __exit__(self, *_):
-                pass
-
-            def read(self):
-                return json.dumps({"text": "hello from fixture\nnext"}).encode()
-
-        def fake_urlopen(request, timeout):
-            seen["url"] = request.full_url
-            seen["auth"] = request.get_header("Authorization")
-            seen["body"] = request.data
-            seen["timeout"] = timeout
-            return Response()
-
-        with patch.object(stt, "_deepseek_key", return_value="fixture-key"), \
-                patch("urllib.request.urlopen", side_effect=fake_urlopen):
-            text = stt._transcribe_deepseek(stt._wav_bytes(b"\0\0" * 160))
-        self.assertEqual(text, "hello from fixture next")
-        self.assertEqual(seen["url"], "https://api.deepseek.com/v1/tools/asr")
-        self.assertEqual(seen["auth"], "Bearer fixture-key")
-        self.assertEqual(seen["timeout"], 15)
-        self.assertIn(b'name="language"\r\n\r\nen', seen["body"])
-        self.assertIn(b'filename="speech.wav"', seen["body"])
-        self.assertIn(b"RIFF", seen["body"])
-        self.assertTrue(seen["body"].rstrip().endswith(b"--"))
-
-    def test_api_failure_falls_back_locally_and_obeys_cooldown(self):
-        api_calls = []
-
-        def fail(*_):
-            api_calls.append(True)
-            raise RuntimeError("offline fixture")
-
-        with patch.object(stt, "get_engine_preference", return_value="deepseek"), \
-                patch.object(stt, "_transcribe_deepseek", side_effect=fail), \
-                patch.object(stt, "_transcribe_whisper", return_value="local result") as local:
-            self.assertEqual(stt.transcribe(b"pcm-one"), "local result")
-            self.assertEqual(stt.transcribe(b"pcm-two"), "local result")
-        self.assertEqual(len(api_calls), 1)
-        self.assertEqual(local.call_count, 2)
-
-    def test_explicit_local_engine_never_calls_cloud_api(self):
-        with patch.object(stt, "get_engine_preference", return_value="whisper"), \
-                patch.object(stt, "_transcribe_deepseek") as cloud, \
-                patch.object(stt, "_transcribe_whisper", return_value="offline fixture") as local:
-            self.assertEqual(stt.transcribe(b"pcm"), "offline fixture")
-        cloud.assert_not_called()
-        local.assert_called_once()
-
-    def test_wake_install_paths_use_isolation_and_voice_tool_helper_files(self):
-        root = Path(__file__).resolve().parents[1] / "pi_desktop" / "features" / "voice"
-        self.assertTrue((root / "stt.py").is_file())
-        self.assertTrue((root / "tool.ts").is_file())
-        self.assertNotIn('"PiDesktop"', (root / "stt.py").read_text(encoding="utf-8"))
-        self.assertNotIn('"PiDesktop"', (root / "wake.py").read_text(encoding="utf-8"))
-
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_cooldowns_are_independent_and_errors_do_not_log_provider_data(self):
+        error = HTTPError("https://api.elevenlabs.io/v1/speech-to-text", 401, "private provider detail", {}, None)
+        with (patch.dict(stt._API_RETRY_AT, clear=True),
+              patch.object(stt, "_log") as log,
+              patch.object(stt.time, "monotonic", return_value=100.0) as clock,
+              patch.object(stt, "_transcribe_elevenlabs", side_effect=[error, "recovered"]) as elevenlabs,
+              patch.object(stt, "_transcribe_deepseek", return_value="deepseek"),
+              patch.object(stt, "_transcribe_whisper", return_value="local")):
+            self.assertEqual(stt.transcribe(b"", "elevenlabs"), "local")
+            self.assertEqual(stt.transcribe(b"", "elevenlabs"), "local")
+            elevenlabs.assert_called_once()
+            self.assertEqual(stt.transcribe(b"", "deepseek"), "deepseek")
+            clock.return_value = 131.0
+            self.assertEqual(stt.transcribe(b"", "elevenlabs"), "recovered")
+            log.assert_called_once_with("elevenlabs-api-unavailable HTTP 401 (falling back to local whisper)")

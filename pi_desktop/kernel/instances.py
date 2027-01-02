@@ -2,7 +2,7 @@
 
 Every launch of ``desktop.py`` is its own mascot process with its own Pi RPC
 session. This module coordinates the shared desktop resources between those
-processes (state lives in ``%LOCALAPPDATA%/PiDesktopCompanion``):
+processes (state lives in ``%LOCALAPPDATA%/PiDesktop``):
 
 - ``bots.json``      registry of running bots (pid -> slot/session), used to
                      give each new bot its own non-overlapping cascade slot and
@@ -25,8 +25,6 @@ import os
 from pathlib import Path
 import time
 
-from pi_desktop.paths import DATA_DIR
-
 DEFAULT_CANVAS_W = 360
 DEFAULT_CANVAS_H = 214
 STEP_X = 200
@@ -34,7 +32,7 @@ STEP_Y = 220
 
 
 def base_dir() -> Path:
-    return DATA_DIR
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "PiDesktop"
 
 
 def pid_alive(pid: int) -> bool:

@@ -8,7 +8,6 @@ control to the resident RPC assistant.
 
 from __future__ import annotations
 
-import argparse
 import ctypes as c
 from ctypes import wintypes as w
 import os
@@ -21,12 +20,11 @@ import threading
 import time
 import tkinter as tk
 
-from pi_desktop.paths import APP_DIR, DATA_DIR, WORKSPACE_DIR
-from pi_desktop.instances import Coordinator
 from pi_desktop.features.chat.mascot import Mascot, log_line
-from pi_desktop.features.setup.profile import load_settings
-from pi_desktop.features.setup.wizard import run_setup
-from pi_desktop.integrations.pi.rpc import Assistant, SESSION_DIR, new_session_id
+from pi_desktop.features.chat.mascot_move import MoveControl
+from pi_desktop.integrations.pi.rpc import Assistant, new_session_id
+from pi_desktop.kernel.instances import Coordinator
+from pi_desktop.kernel.paths import APP_DIR, DATA_DIR, SESSION_DIR, WORKSPACE_DIR
 
 # Multi-bot: every launch is its own bot process (no single-instance mutex).
 # Coordinator assigns each bot a screen slot and elects the one active bot that
@@ -91,7 +89,9 @@ class DesktopApp:
         # Newest launched bot becomes the active one; older bots hand over the
         # microphone wake listener and Alt+/ hotkey on their next tick.
         self.coordinator.claim_active()
-        self.assistant = Assistant(self._assistant_event, session_id=self.session_id)
+        self.move_control = MoveControl()
+        self.assistant = Assistant(self._assistant_event, session_id=self.session_id,
+                                   move_directory=self.move_control.path)
         self.history_mode = False
         self.history_pending = False
         self.quitting = False
@@ -120,8 +120,8 @@ class DesktopApp:
         try:
             self.assistant.start()
         except Exception as exc:
-            log_line(f"assistant-start-error {type(exc).__name__}")
-            self.mascot.post_event({"type": "error", "message": "Assistant could not start. Run Pi Desktop setup again."})
+            log_line(f"assistant-start-error {type(exc).__name__}: {exc}")
+            self.mascot.post_event({"type": "error", "message": "Assistant could not start"})
 
     def _poll_events(self):
         try:
@@ -140,21 +140,21 @@ class DesktopApp:
             pass
         finally:
             if not self.quitting:
+                self.move_control.poll(self.mascot.move_self)
                 self.root.after(60, self._poll_events)
 
     def _handle_assistant(self, event: dict):
         kind = event.get("type")
         if kind == "ready":
-            self.mascot.post_event({"type": "state", "state": "idle"})
-            self.mascot.post_event({"type": "notice", "message": "Ready — right-click to type or enable voice"})
+            hint = "press Alt+/ or say Hey Pi" if self.mascot.capture_enabled else "press Alt+/ to type"
+            self.mascot.post_event({"type": "notice", "message": f"Ready — {hint}"})
             return
         if kind == "exited":
             log_line(f"rpc-exited code={event.get('code')}")
-            message = "Assistant stopped unexpectedly" if event.get("was_ready") else "Assistant could not start. Run Pi Desktop setup again."
-            self.mascot.post_event({"type": "error", "message": message})
+            self.mascot.post_event({"type": "error", "message": "Assistant stopped unexpectedly"})
             return
         if kind == "error":
-            log_line("rpc-error")
+            log_line(f"rpc-error {event.get('message', '')[:180]}")
             self.mascot.post_event({"type": "error", "message": str(event.get("message", "Assistant error"))})
             return
         self.mascot.post_event(event)
@@ -175,7 +175,8 @@ class DesktopApp:
 
     def _on_command(self, text: str):
         if self.history_mode:
-            self.mascot.post_event({"type": "notice", "message": "History is open; close the TUI to talk again"})
+            self.mascot.post_event({"type": "notice", "message": "History is open; close the TUI to send a message"})
+            self.mascot.post_event({"type": "state", "state": "idle"})
             return
         if self.quitting:
             return
@@ -276,11 +277,8 @@ class DesktopApp:
                         break
                 time.sleep(0.25)
             log_line(f"history-tui-closed code={code}")
-            if code:
-                self.events.put(("history_error", f"TUI exit code {code}"))
-                return
         except Exception as exc:
-            self.events.put(("history_error", type(exc).__name__))
+            self.events.put(("history_error", f"{type(exc).__name__}: {exc}"))
             return
         self.events.put(("history_closed", 0))
 
@@ -332,23 +330,24 @@ class DesktopApp:
                 self.assistant.stop(abort=True, timeout=3)
         except Exception:
             pass
+        try:
+            self.move_control.close()
+        except OSError as exc:
+            log_line(f"move-control-cleanup-error {type(exc).__name__}")
         log_line("desktop quit fast" if fast else "desktop quit")
 
 
 def main():
     if os.name != "nt":
         raise SystemExit("Pi Desktop currently targets Windows")
-    parser = argparse.ArgumentParser(description="Pi Desktop companion")
-    parser.add_argument("--setup", action="store_true", help="reopen the first-run setup wizard")
-    args = parser.parse_args()
     try:
         root = tk.Tk()
-        if args.setup or not load_settings()["model"]:
-            if not run_setup(root):
-                root.destroy()
-                return
         DesktopApp(root)
         root.mainloop()
     except Exception as exc:
         log_line(f"desktop-fatal {type(exc).__name__}: {exc}")
         raise
+
+
+if __name__ == "__main__":
+    main()
